@@ -47,6 +47,22 @@ XRECOVERYBIN = xrecovery
 OBJDIR    = build
 DEBUGDIR  = build-debug
 
+# UCore is implemented in Rust and exported as a staticlib over the C ABI.
+CARGO       ?= cargo
+UCORE_RS_DIR = rust/ucore
+UCORE_PROFILE ?= release
+ifeq ($(UCORE_PROFILE),debug)
+UCORE_RS_FLAGS =
+UCORE_RLIB = $(UCORE_RS_DIR)/target/debug/libxenus_ucore.a
+else
+UCORE_RS_FLAGS = --release
+UCORE_RLIB = $(UCORE_RS_DIR)/target/release/libxenus_ucore.a
+endif
+UCORE_RS_SRC = $(wildcard $(UCORE_RS_DIR)/src/*.rs) $(UCORE_RS_DIR)/Cargo.toml \
+               $(UCORE_RS_DIR)/Cargo.lock
+# native artifacts required by Rust's static libstd (glibc targets)
+RUST_LIBS = -lpthread -lm -lrt -lutil
+
 HALDIR    = hal
 # hard limit for the Xvfb suite so `make test` can never hang
 TEST_TIMEOUT ?= 300
@@ -62,7 +78,7 @@ OBJ = $(patsubst %.c,$(OBJDIR)/%.o,$(SRC))
 APISRC = src/cache.c src/api/common.c src/api/config.c src/api/event.c \
          src/api/notification.c src/api/window.c src/api/app.c src/api/net.c \
          src/config_manager.c \
-         src/core/ucore.c src/core/auth.c src/core/sysinfo.c src/core/proc.c src/core/apps.c \
+         src/core/ucore_log.c src/core/auth.c \
          src/bios/bios_config.c \
          src/plugin/loader.c src/plugin/manager.c \
          src/security/core.c src/security/scanner.c src/security/policy.c \
@@ -85,7 +101,7 @@ DEP = $(OBJ:.o=.d) $(APIOBJ:.o=.d) $(BIOSOBJ:.o=.d) $(BIOSUIOBJ:.o=.d) \
 
 TESTBIN = tests/testclient tests/rootpixel tests/screenshot tests/api_test \
           tests/security_test tests/cache_test tests/ucore_test tests/bios_test \
-          tests/config_manager_test
+          tests/config_manager_test tests/auth_test
 NETTEST  = tests/net_test
 
 # plugin shared objects (needed by the API tests)
@@ -97,8 +113,15 @@ PLUGINS     = $(EXAMPLE_SO) $(BADVER_SO) $(FAILINIT_SO)
 
 all: $(BIN) $(TESTBIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN)
 
-$(BIN): $(OBJ) $(APILIB)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(APILIB) $(LDLIBS)
+$(BIN): $(OBJ) $(APILIB) $(UCORE_RLIB)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) \
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
+
+$(UCORE_RLIB): $(UCORE_RS_SRC)
+	@mkdir -p $(dir $@)
+	$(CARGO) build --manifest-path $(UCORE_RS_DIR)/Cargo.toml \
+		$(UCORE_RS_FLAGS) --offline --locked
 
 $(APILIB): $(APIOBJ)
 	@mkdir -p $(dir $@)
@@ -131,25 +154,33 @@ tests/cache_test: tests/cache_test.c src/cache.c src/cache.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/cache_test.c \
 		src/cache.c $(LDLIBS)
 
-tests/security_test: tests/security_test.c src/util.c $(APILIB)
+tests/security_test: tests/security_test.c src/util.c $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/security_test.c \
-		src/util.c $(APILIB) $(LDLIBS)
+		src/util.c -Wl,--start-group $(APILIB) $(UCORE_RLIB) \
+		-Wl,--end-group $(LDLIBS) $(RUST_LIBS)
 
-tests/ucore_test: tests/ucore_test.c $(APILIB)
+tests/ucore_test: tests/ucore_test.c $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/ucore_test.c \
-		$(APILIB) $(LDLIBS)
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
 
 tests/bios_test: tests/bios_test.c src/bios/bios_config.c $(BIOSDEPS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/bios_test.c \
 		src/bios/bios_config.c $(LDLIBS)
 
-tests/config_manager_test: tests/config_manager_test.c $(APILIB)
+tests/config_manager_test: tests/config_manager_test.c $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/config_manager_test.c \
-		$(APILIB) $(LDLIBS)
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
 
-tests/api_test: tests/api_test.c $(APILIB) $(PLUGINS)
+tests/auth_test: tests/auth_test.c src/core/auth.c include/xenus/ucore.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/auth_test.c \
+		src/core/auth.c $(LDLIBS)
+
+tests/api_test: tests/api_test.c $(APILIB) $(UCORE_RLIB) $(PLUGINS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/api_test.c \
-		$(APILIB) $(LDLIBS)
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
 
 $(EXAMPLE_SO): plugins/example/example.c $(wildcard include/xenus/*.h)
 	@mkdir -p $(dir $@)
@@ -165,16 +196,18 @@ $(FAILINIT_SO): tests/plugins/failinit.c $(wildcard include/xenus/*.h)
 
 plugins: $(PLUGINS)
 
-$(NETTEST): tests/net_test.c $(APILIB)
+$(NETTEST): tests/net_test.c $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/net_test.c \
-		$(APILIB) $(LDLIBS)
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
 
 test-net: $(NETTEST)
 	./$(NETTEST)
 
 # a separate object directory keeps the release build intact
 debug:
-	@$(MAKE) BIN=$(DEBUGBIN) OBJDIR=$(DEBUGDIR) OPT="-O0 -g" $(DEBUGBIN)
+	@$(MAKE) BIN=$(DEBUGBIN) OBJDIR=$(DEBUGDIR) OPT="-O0 -g" \
+		UCORE_PROFILE=debug $(DEBUGBIN)
 
 run: $(BIN)
 	./$(BIN) $(ARGS)
@@ -193,6 +226,8 @@ test: $(BIN) $(TESTBIN) hal
 	./tests/bios_test
 	@echo "== XENUS Config Manager tests =="
 	./tests/config_manager_test
+	@echo "== XENUS authentication tests =="
+	./tests/auth_test
 	@echo "== XENUS App API tests =="
 	./tests/api_test $(EXAMPLE_SO) $(BADVER_SO) $(FAILINIT_SO)
 	@echo "== XENUS security boundary tests =="
@@ -206,7 +241,7 @@ test-bios: $(BIOSBIN) $(XFIRMBIN) tests/bios_test
 test-bios-gui: $(BIOSBIN) $(XFIRMBIN)
 	bash tests/bios_ui_test.sh
 
-install: $(BIN) $(APILIB) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN)
+install: $(BIN) $(APILIB) $(UCORE_RLIB) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN)
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(BIN) $(DESTDIR)$(BINDIR)/$(BIN)
 	install -m 755 $(BIOSBIN) $(DESTDIR)$(BINDIR)/$(BIOSBIN)
@@ -218,6 +253,7 @@ install: $(BIN) $(APILIB) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN)
 	install -m 644 include/xenus/*.h $(DESTDIR)$(INCDIR)/xenus/
 	install -d $(DESTDIR)$(LIBDIR)
 	install -m 644 $(APILIB) $(DESTDIR)$(LIBDIR)/libxenusapp.a
+	install -m 644 $(UCORE_RLIB) $(DESTDIR)$(LIBDIR)/libxenusucore.a
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(BIN)
@@ -227,10 +263,11 @@ uninstall:
 	rm -f $(DESTDIR)$(SHAREDIR)/config.sample
 	rm -rf $(DESTDIR)$(INCDIR)/xenus
 	rm -f $(DESTDIR)$(LIBDIR)/libxenusapp.a
+	rm -f $(DESTDIR)$(LIBDIR)/libxenusucore.a
 	-rmdir $(DESTDIR)$(SHAREDIR)
 
 clean:
-	rm -rf $(OBJDIR) $(DEBUGDIR)
+	rm -rf $(OBJDIR) $(DEBUGDIR) $(UCORE_RS_DIR)/target
 	rm -f src/*.o $(BIN) $(DEBUGBIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN) $(TESTBIN)
 	$(MAKE) -C $(HALDIR) clean
 

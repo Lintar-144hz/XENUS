@@ -10,9 +10,24 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static int checks;
 static int failures;
+
+static int module_init_calls;
+static int module_shutdown_calls;
+
+static int test_module_init(void)
+{
+    module_init_calls++;
+    return 0;
+}
+
+static void test_module_shutdown(void)
+{
+    module_shutdown_calls++;
+}
 
 static int event_a_calls;
 static int event_b_calls;
@@ -73,12 +88,42 @@ int main(void)
     xenus_core_event_t ev;
     int n;
 
+    /* Invalid FFI input is rejected before initialization too. */
+    CHECK(xenus_core_load(NULL) == -1, "null load rejected");
+    CHECK(xenus_core_processes(NULL, 8) == 0, "null process output rejected");
+    CHECK(xenus_core_process_get(1, NULL) == XENUS_CORE_ERR_ARG,
+          "null process_get output rejected");
+    CHECK(xenus_core_hardware(NULL, 0) == XENUS_CORE_ERR_ARG,
+          "null hardware output rejected");
+    CHECK(xenus_core_log_entries(NULL, 4) == 0, "null log output rejected");
+    CHECK(xenus_core_modules(NULL, 4) == 0, "null module output rejected");
+    CHECK(xenus_core_event_subscribe(XENUS_CORE_EV_HARDWARE, NULL, NULL) ==
+              XENUS_CORE_ERR_ARG, "null event callback rejected");
+    CHECK(xenus_core_event_subscribe(-1, event_callback_a, NULL) ==
+              XENUS_CORE_ERR_ARG, "negative event type rejected");
+    CHECK(xenus_core_event_unsubscribe(NULL, NULL) == XENUS_CORE_ERR_ARG,
+          "null unsubscribe rejected");
+    CHECK(xenus_core_event_emit(0, "test", "bad") == XENUS_CORE_ERR_ARG,
+          "zero event type rejected");
+    CHECK(xenus_core_event_poll(NULL) == 0, "null event poll rejected");
+    CHECK(strcmp(xenus_core_process_action_name(
+                     (xenus_core_proc_action_t)99), "?") == 0,
+          "unknown action name");
+    CHECK(xenus_core_process_action(0, XENUS_PROC_TERM) ==
+              XENUS_CORE_ERR_ARG, "pid zero action rejected");
+    CHECK(xenus_core_process_action((int)getpid(), XENUS_PROC_TERM) ==
+              XENUS_CORE_ERR_DENIED, "self is a critical process");
+    CHECK(xenus_core_process_is_critical(1) != 0, "pid 1 is critical");
+
     CHECK(xenus_core_state() == XENUS_CORE_DOWN, "starts down");
     CHECK(xenus_core_init(NULL) == XENUS_CORE_OK, "init succeeds");
     CHECK(xenus_core_state() == XENUS_CORE_RUNNING, "running after init");
     CHECK(xenus_core_init(NULL) == XENUS_CORE_ERR_STATE,
           "double init rejected");
     CHECK(strcmp(xenus_core_version(), "1.0") == 0, "version exposed");
+    CHECK(xenus_core_started_ms() > 0, "start timestamp recorded");
+    CHECK(xenus_core_tick() == 1, "first tick samples immediately");
+    CHECK(xenus_core_tick() == 0, "immediate tick is rate limited");
 
     info = *xenus_core_sysinfo();
     CHECK(info.os[0] != '\0', "os name populated");
@@ -108,6 +153,28 @@ int main(void)
     CHECK(n >= 5, "core modules registered");
     CHECK(n <= XENUS_CORE_MAX_MODULES, "module snapshot honours capacity");
 
+    CHECK(xenus_core_module_register("testmod", "1.0", "lifecycle test",
+                                     test_module_init,
+                                     test_module_shutdown) == XENUS_CORE_OK,
+          "test module registered");
+    CHECK(module_init_calls == 1, "module init callback ran once");
+    CHECK(xenus_core_module_register("testmod", "1.0", "duplicate",
+                                     NULL, NULL) == XENUS_CORE_ERR_STATE,
+          "duplicate module rejected");
+    CHECK(xenus_core_module_register(NULL, "1.0", "bad", NULL, NULL) ==
+              XENUS_CORE_ERR_ARG, "null module name rejected");
+    CHECK(xenus_core_module_stop("testmod") == XENUS_CORE_OK,
+          "test module stopped");
+    CHECK(module_shutdown_calls == 1, "module shutdown callback ran");
+    CHECK(xenus_core_module_stop("testmod") == XENUS_CORE_OK,
+          "stopping inactive module is idempotent");
+    CHECK(module_shutdown_calls == 1, "inactive stop does not re-run shutdown");
+    CHECK(xenus_core_module_start("testmod") == XENUS_CORE_OK,
+          "test module restarted");
+    CHECK(module_init_calls == 2, "restart re-ran init callback");
+    CHECK(xenus_core_module_start("missing-module") ==
+              XENUS_CORE_ERR_UNAVAILABLE, "unknown module rejected");
+
     CHECK(xenus_core_hardware(&hw, 1) == XENUS_CORE_OK, "hardware probed");
     CHECK(hw.wifi >= XENUS_HW_UNKNOWN && hw.wifi <= XENUS_HW_DENIED,
           "wifi state is a real enum");
@@ -122,6 +189,13 @@ int main(void)
     CHECK(xenus_core_dnd_get() == 1, "dnd can be enabled");
     xenus_core_dnd_set(0);
     CHECK(xenus_core_dnd_get() == 0, "dnd can be disabled");
+
+    xenus_core_log(1, "probe %d", 42);
+    CHECK(xenus_core_log_entries(logs, 1) == 1, "log ring readable");
+    CHECK(strcmp(logs[0].text, "probe 42") == 0,
+          "variadic log shim reaches Rust ring");
+    CHECK(strcmp(logs[0].source, "ucore") == 0, "log source populated");
+    CHECK(logs[0].level == 1, "log level preserved");
 
     CHECK(xenus_core_event_subscribe(XENUS_CORE_EV_HARDWARE,
                                     event_callback_a, NULL) == XENUS_CORE_OK,
@@ -160,6 +234,25 @@ int main(void)
 
     xenus_core_shutdown();
     CHECK(xenus_core_state() == XENUS_CORE_DOWN, "shutdown returns down");
+    CHECK(strlen(xenus_core_config_path()) == 0,
+          "shutdown clears config path");
+    CHECK(xenus_core_modules(mods, 4) == 0, "shutdown clears modules");
+    CHECK(xenus_core_log_entries(logs, 4) == 0, "shutdown clears log ring");
+    CHECK(xenus_core_event_poll(&ev) == 0, "shutdown clears event ring");
+    CHECK(xenus_core_module_register("late", "1.0", "", NULL, NULL) ==
+              XENUS_CORE_ERR_STATE, "module registration requires running state");
+    xenus_core_shutdown();
+    CHECK(xenus_core_state() == XENUS_CORE_DOWN,
+          "repeated shutdown is harmless");
+
+    CHECK(xenus_core_init("/tmp/xenus-ucore-test.conf") == XENUS_CORE_OK,
+          "repeated initialization succeeds");
+    CHECK(strcmp(xenus_core_config_path(), "/tmp/xenus-ucore-test.conf") == 0,
+          "config path preserved across ABI");
+    CHECK(xenus_core_init(NULL) == XENUS_CORE_ERR_STATE,
+          "double init rejected after reinit");
+    xenus_core_shutdown();
+    CHECK(xenus_core_state() == XENUS_CORE_DOWN, "second cycle shuts down");
 
     printf("ucore_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

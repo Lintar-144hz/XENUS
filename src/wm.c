@@ -446,7 +446,7 @@ static void client_set_opacity(Client *c, float a)
         a = 0.0f;
     if (a > 1.0f)
         a = 1.0f;
-    opacity = (unsigned long)(a * 4294967295.0f);
+    opacity = (unsigned long)((double)a * 4294967295.0 + 0.5);
     XChangeProperty(sc.dpy, c->frame, sc.atom_net_wm_opacity, XA_CARDINAL,
                     32, PropModeReplace, (unsigned char *)&opacity, 1);
 }

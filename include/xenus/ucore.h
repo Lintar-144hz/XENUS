@@ -211,6 +211,8 @@ int xenus_auth_set_password_recoverable(
 int xenus_auth_recover(const char *recovery_key);
 int xenus_auth_change_password(const char *old_password, const char *new_password);
 int xenus_auth_verify(const char *password);
+/* Non-zero while failed-attempt throttling is still active, in milliseconds. */
+int xenus_auth_retry_after_ms(void);
 int xenus_auth_lock(void);
 int xenus_auth_disable(const char *password);
 

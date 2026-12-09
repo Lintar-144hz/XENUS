@@ -1,0 +1,25 @@
+[package]
+name = "xenus-ucore"
+version = "1.0.0"
+edition = "2021"
+description = "XENUS UCore runtime implemented in Rust, exported over the stable C ABI"
+license = "MIT"
+publish = false
+
+[lib]
+name = "xenus_ucore"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+# No external crates: UCore must stay dependency-free and build offline.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

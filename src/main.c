@@ -490,6 +490,7 @@ static void event_loop(void)
         system_center_tick();
         control_center_tick();
         notification_center_tick();
+        auth_screen_tick();
 
         if (xenus_security_pending()) {
             xenus_security_pump();
@@ -557,6 +558,12 @@ static void event_loop(void)
 
             if (mms >= 0 && (timeout < 0 || mms < timeout))
                 timeout = mms;
+        }
+        if (auth_screen_active()) {
+            int ats = auth_screen_timeout_ms();
+
+            if (ats >= 0 && (timeout < 0 || ats < timeout))
+                timeout = ats;
         }
         rc = poll(pfds, (nfds_t)np, timeout);
 
@@ -870,8 +877,29 @@ int main(int argc, char **argv)
 
         while (auth_screen_active()) {
             XEvent auth_event;
-            XNextEvent(sc.dpy, &auth_event);
-            auth_screen_handle_event(&auth_event);
+
+            while (XPending(sc.dpy) > 0) {
+                XNextEvent(sc.dpy, &auth_event);
+                auth_screen_handle_event(&auth_event);
+            }
+
+            if (!auth_screen_active())
+                break;
+
+            {
+                int timeout = auth_screen_timeout_ms();
+                struct pollfd pfd;
+
+                if (timeout < 0)
+                    timeout = 1000;
+
+                pfd.fd = ConnectionNumber(sc.dpy);
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                (void)poll(&pfd, 1, timeout);
+            }
+
+            auth_screen_tick();
         }
     }
 
