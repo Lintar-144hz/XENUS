@@ -18,6 +18,7 @@ A lightweight Linux desktop environment written from scratch in **C11 + Xlib**.
 ![Runtime](https://img.shields.io/badge/runtime-libX11%20%C2%B7%20libcrypt%20%C2%B7%20libc-3fb950?style=flat-square)
 ![Tests](https://img.shields.io/badge/tests-1%2C300%2B%20checks-3fb950?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)
+![Rust](https://img.shields.io/badge/Rust-Native-orange?logo=rust&logoColor=white)
 
 <br>
 
