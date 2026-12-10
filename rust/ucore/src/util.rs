@@ -599,10 +599,9 @@ pub fn run_capture(argv: &[&[u8]], out: &mut [u8], timeout_ms: i32) -> i32 {
     if let Some(mark) = find(&out[..end], b"__XENUS_RC=") {
         let mut start = mark;
         let mut code = -1i32;
-        // Compatibility note: the original C implementation reads the status
-        // from `mark + 10`, which lands on the '=' separator.  Keep that
-        // exact offset so command-backed probes/setters behave identically.
-        let val = &out[(mark + 10).min(end)..end];
+        // Skip the complete "__XENUS_RC=" marker before parsing the exit code.
+        let marker = b"__XENUS_RC=";
+        let val = &out[(mark + marker.len()).min(end)..end];
         let (parsed, _) = parse_i32(val);
         if parsed.is_some() {
             code = parsed.unwrap();
@@ -752,5 +751,33 @@ pub fn for_each_token(bytes: &[u8], mut f: impl FnMut(&[u8])) {
             i += 1;
         }
         f(&bytes[start..i]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_capture;
+
+    #[test]
+    fn run_capture_returns_zero_on_success() {
+        let mut out = [0u8; 256];
+        let rc = run_capture(&[b"/bin/true"], &mut out, 2000);
+        assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn run_capture_returns_nonzero_on_failure() {
+        let mut out = [0u8; 256];
+        let rc = run_capture(&[b"/bin/false"], &mut out, 2000);
+        assert_eq!(rc, 1);
+    }
+
+    #[test]
+    fn run_capture_captures_output() {
+        let mut out = [0u8; 256];
+        let rc = run_capture(&[b"/bin/echo", b"XENUS_TEST"], &mut out, 2000);
+        assert_eq!(rc, 0);
+        assert_eq!(&out[..10], b"XENUS_TEST");
+        assert_eq!(out[10], 0);
     }
 }
