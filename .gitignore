@@ -72,3 +72,6 @@ __pycache__/
 # Rust build artifacts
 /target/
 /rust/ucore/target/
+
+# Local authentication audit backup
+/.backup/auth-audit/
