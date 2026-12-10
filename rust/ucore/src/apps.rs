@@ -300,7 +300,7 @@ pub fn launch(index: i32) -> i32 {
         copy_cstr(&mut exec, &st.apps[index as usize].exec);
         copy_cstr(&mut name, &st.apps[index as usize].name);
     }
-    if !spawn_detached(&exec[..cstr_len(&exec)]) {
+    if crate::runner::spawn_detached_line(&exec[..cstr_len(&exec)]) < 0 {
         return ERR;
     }
 

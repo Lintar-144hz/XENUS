@@ -364,6 +364,10 @@ int config_set_value(const char *key, const char *value)
     if (!key || !*key || !value || !cfg.config_path[0])
         return -1;
     keylen = strlen(key);
+    /* Guard the line[keylen] probe below: a caller-supplied key longer than
+       the read buffer must never index outside it. */
+    if (keylen >= sizeof(line))
+        return -1;
     snprintf(tmp, sizeof(tmp), "%s.tmp", cfg.config_path);
     in = fopen(cfg.config_path, "r");
     out = fopen(tmp, "w");

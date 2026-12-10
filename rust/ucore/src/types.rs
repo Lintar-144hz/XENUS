@@ -12,6 +12,7 @@ pub const MAX_PROC: usize = 256;
 pub const MAX_APPS: usize = 128;
 pub const MAX_SERVICES: usize = 48;
 pub const MAX_MODULES: usize = 16;
+pub const MAX_LAUNCHED: usize = 16;
 pub const LOG_RING: usize = 128;
 pub const EVENT_RING: usize = 64;
 pub const EVENT_SUBS: usize = 16;
@@ -128,6 +129,16 @@ pub struct Module {
     pub started_ms: u64,
 }
 
+/// A child process launched by the Universal Application Runner.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Launch {
+    pub pid: i32,
+    pub detached: i32,
+    pub started_ms: u64,
+    pub program: [u8; NAME],
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct LogEntry {
@@ -204,6 +215,7 @@ const _: () = {
     assert!(core::mem::size_of::<App>() == 492);
     assert!(core::mem::size_of::<Service>() == 208);
     assert!(core::mem::size_of::<Module>() == 176);
+    assert!(core::mem::size_of::<Launch>() == 80);
     assert!(core::mem::size_of::<LogEntry>() == 240);
     assert!(core::mem::size_of::<Event>() == 240);
     assert!(core::mem::size_of::<SysInfo>() == 392);
@@ -273,6 +285,13 @@ pub const ZERO_MODULE: Module = Module {
     active: 0,
     calls: 0,
     started_ms: 0,
+};
+
+pub const ZERO_LAUNCH: Launch = Launch {
+    pid: 0,
+    detached: 0,
+    started_ms: 0,
+    program: [0; NAME],
 };
 
 pub const ZERO_LOG: LogEntry = LogEntry {

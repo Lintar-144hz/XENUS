@@ -10,7 +10,8 @@
 #   make hal          build only the HAL static library
 #   make plugins      build only the example/test plugin shared objects
 #   make install      install into $(PREFIX), DESTDIR is honoured
-#   make uninstall    remove the installed files
+#   make uninstall    remove files recorded by the native installer manifest
+#   make test-install test staged install, reinstall and safe uninstall
 #   make clean        remove build artifacts (never sources or docs)
 #
 # No architecture specific flags (-march/-mcpu/...) are used: the project is
@@ -32,12 +33,14 @@ CPPFLAGS += -Iinclude
 LDFLAGS   ?= $(EXTRA_LDFLAGS)
 LDLIBS    ?= -lX11 -ldl -lcrypt
 
-PREFIX    ?= /usr/local
+PREFIX    ?= /usr
 BINDIR    ?= $(PREFIX)/bin
 LIBDIR    ?= $(PREFIX)/lib
 INCDIR    ?= $(PREFIX)/include
 SHAREDIR  ?= $(PREFIX)/share/xenus
 DESTDIR   ?=
+INSTALL_DEV ?= 1
+UNINSTALL_FORCE ?= 0
 
 BIN       = xenus
 DEBUGBIN  = xenus-debug
@@ -63,6 +66,12 @@ UCORE_RS_SRC = $(wildcard $(UCORE_RS_DIR)/src/*.rs) $(UCORE_RS_DIR)/Cargo.toml \
 # native artifacts required by Rust's static libstd (glibc targets)
 RUST_LIBS = -lpthread -lm -lrt -lutil
 
+# Native Installation Manager (Rust, no external crates).
+INSTALLER_RS_DIR = rust/installer
+INSTALLER_BIN    = $(INSTALLER_RS_DIR)/target/release/xenus-installer
+INSTALLER_RS_SRC = $(wildcard $(INSTALLER_RS_DIR)/src/*.rs) \
+                   $(INSTALLER_RS_DIR)/Cargo.toml $(INSTALLER_RS_DIR)/Cargo.lock
+
 HALDIR    = hal
 # hard limit for the Xvfb suite so `make test` can never hang
 TEST_TIMEOUT ?= 300
@@ -75,7 +84,7 @@ SRC = src/main.c src/util.c src/ui.c src/config.c src/wm.c src/input.c \
 OBJ = $(patsubst %.c,$(OBJDIR)/%.o,$(SRC))
 
 # the App API + plugin system: a static library shared by xenus and the tests
-APISRC = src/cache.c src/api/common.c src/api/config.c src/api/event.c \
+APISRC = src/cache.c src/api/common.c src/api/config.c \
          src/api/notification.c src/api/window.c src/api/app.c src/api/net.c \
          src/config_manager.c \
          src/core/ucore_log.c src/core/auth.c \
@@ -101,7 +110,8 @@ DEP = $(OBJ:.o=.d) $(APIOBJ:.o=.d) $(BIOSOBJ:.o=.d) $(BIOSUIOBJ:.o=.d) \
 
 TESTBIN = tests/testclient tests/rootpixel tests/screenshot tests/api_test \
           tests/security_test tests/cache_test tests/ucore_test tests/bios_test \
-          tests/config_manager_test tests/auth_test
+          tests/config_manager_test tests/auth_test tests/memory_safety_test \
+          tests/runner_test
 NETTEST  = tests/net_test
 
 # plugin shared objects (needed by the API tests)
@@ -111,7 +121,7 @@ BADVER_SO   = $(PLUGIN_DIR)/test-badver.so
 FAILINIT_SO = $(PLUGIN_DIR)/test-failinit.so
 PLUGINS     = $(EXAMPLE_SO) $(BADVER_SO) $(FAILINIT_SO)
 
-all: $(BIN) $(TESTBIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN)
+all: $(BIN) $(TESTBIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN) $(INSTALLER_BIN)
 
 $(BIN): $(OBJ) $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) \
@@ -123,8 +133,14 @@ $(UCORE_RLIB): $(UCORE_RS_SRC)
 	$(CARGO) build --manifest-path $(UCORE_RS_DIR)/Cargo.toml \
 		$(UCORE_RS_FLAGS) --offline --locked
 
+$(INSTALLER_BIN): $(INSTALLER_RS_SRC)
+	@mkdir -p $(dir $@)
+	$(CARGO) build --manifest-path $(INSTALLER_RS_DIR)/Cargo.toml \
+		--release --offline --locked
+
 $(APILIB): $(APIOBJ)
 	@mkdir -p $(dir $@)
+	rm -f $@
 	$(AR) rcs $@ $(APIOBJ)
 
 $(BIOSLIB): $(BIOSOBJ)
@@ -134,8 +150,12 @@ $(BIOSLIB): $(BIOSOBJ)
 $(BIOSBIN): $(BIOSUIOBJ) $(BIOSLIB) $(BIOSDEPS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(BIOSUIOBJ) $(BIOSLIB) -lX11
 
-$(XRECOVERYBIN): src/recovery/xrecovery.c src/core/auth.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $^ -lcrypt
+$(XRECOVERYBIN): src/recovery/xrecovery.c src/core/auth.c \
+                 src/bios/bios_config.c $(UCORE_RLIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -s -o $@ \
+		src/recovery/xrecovery.c src/core/auth.c src/bios/bios_config.c \
+		-Wl,--start-group $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
 
 $(XFIRMBIN): $(XFIRMOBJ) $(OBJDIR)/src/bios/bios_config.o $(BIOSDEPS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(XFIRMOBJ) \
@@ -164,6 +184,11 @@ tests/ucore_test: tests/ucore_test.c $(APILIB) $(UCORE_RLIB)
 		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
 		$(LDLIBS) $(RUST_LIBS)
 
+tests/runner_test: tests/runner_test.c include/xenus/runner.h $(APILIB) $(UCORE_RLIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/runner_test.c \
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
+
 tests/bios_test: tests/bios_test.c src/bios/bios_config.c $(BIOSDEPS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/bios_test.c \
 		src/bios/bios_config.c $(LDLIBS)
@@ -173,9 +198,17 @@ tests/config_manager_test: tests/config_manager_test.c $(APILIB) $(UCORE_RLIB)
 		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
 		$(LDLIBS) $(RUST_LIBS)
 
-tests/auth_test: tests/auth_test.c src/core/auth.c include/xenus/ucore.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/auth_test.c \
-		src/core/auth.c $(LDLIBS)
+tests/auth_test: tests/auth_test.c src/core/auth.c include/xenus/ucore.h \
+                 src/bios/bios_config.c $(UCORE_RLIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -s -o $@ tests/auth_test.c \
+		src/core/auth.c src/bios/bios_config.c \
+		-Wl,--start-group $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
+
+tests/memory_safety_test: tests/memory_safety_test.c $(APILIB) $(UCORE_RLIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/memory_safety_test.c \
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
 
 tests/api_test: tests/api_test.c $(APILIB) $(UCORE_RLIB) $(PLUGINS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/api_test.c \
@@ -215,19 +248,25 @@ run: $(BIN)
 hal:
 	$(MAKE) -C $(HALDIR) all
 
-test: $(BIN) $(TESTBIN) hal
+test: $(BIN) $(TESTBIN) hal $(INSTALLER_BIN)
 	@echo "== HAL tests =="
 	$(MAKE) -C $(HALDIR) test
+	@echo "== XENUS installation tests =="
+	bash tests/install_test.sh $(INSTALLER_BIN)
 	@echo "== XENUS cache tests =="
 	./tests/cache_test
 	@echo "== XENUS UCore tests =="
 	./tests/ucore_test
+	@echo "== XENUS runner tests =="
+	./tests/runner_test
 	@echo "== XENUS BIOS engine tests =="
 	./tests/bios_test
 	@echo "== XENUS Config Manager tests =="
 	./tests/config_manager_test
 	@echo "== XENUS authentication tests =="
 	./tests/auth_test
+	@echo "== XENUS memory safety tests =="
+	./tests/memory_safety_test
 	@echo "== XENUS App API tests =="
 	./tests/api_test $(EXAMPLE_SO) $(BADVER_SO) $(FAILINIT_SO)
 	@echo "== XENUS security boundary tests =="
@@ -241,37 +280,35 @@ test-bios: $(BIOSBIN) $(XFIRMBIN) tests/bios_test
 test-bios-gui: $(BIOSBIN) $(XFIRMBIN)
 	bash tests/bios_ui_test.sh
 
-install: $(BIN) $(APILIB) $(UCORE_RLIB) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN)
-	install -d $(DESTDIR)$(BINDIR)
-	install -m 755 $(BIN) $(DESTDIR)$(BINDIR)/$(BIN)
-	install -m 755 $(BIOSBIN) $(DESTDIR)$(BINDIR)/$(BIOSBIN)
-	install -m 755 $(XFIRMBIN) $(DESTDIR)$(BINDIR)/$(XFIRMBIN)
-	install -m 755 $(XRECOVERYBIN) $(DESTDIR)$(BINDIR)/$(XRECOVERYBIN)
-	install -d $(DESTDIR)$(SHAREDIR)
-	install -m 644 config/xenus-config.sample $(DESTDIR)$(SHAREDIR)/config.sample
-	install -d $(DESTDIR)$(INCDIR)/xenus
-	install -m 644 include/xenus/*.h $(DESTDIR)$(INCDIR)/xenus/
-	install -d $(DESTDIR)$(LIBDIR)
-	install -m 644 $(APILIB) $(DESTDIR)$(LIBDIR)/libxenusapp.a
-	install -m 644 $(UCORE_RLIB) $(DESTDIR)$(LIBDIR)/libxenusucore.a
+test-install: $(BIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN) $(INSTALLER_BIN)
+	bash tests/install_test.sh $(INSTALLER_BIN)
 
-uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/$(BIN)
-	rm -f $(DESTDIR)$(BINDIR)/$(BIOSBIN)
-	rm -f $(DESTDIR)$(BINDIR)/$(XFIRMBIN)
-	rm -f $(DESTDIR)$(BINDIR)/$(XRECOVERYBIN)
-	rm -f $(DESTDIR)$(SHAREDIR)/config.sample
-	rm -rf $(DESTDIR)$(INCDIR)/xenus
-	rm -f $(DESTDIR)$(LIBDIR)/libxenusapp.a
-	rm -f $(DESTDIR)$(LIBDIR)/libxenusucore.a
-	-rmdir $(DESTDIR)$(SHAREDIR)
+INSTALL_ARGS = --source "$(CURDIR)" --prefix "$(PREFIX)" \
+               --bindir "$(BINDIR)" --libdir "$(LIBDIR)" \
+               --includedir "$(INCDIR)" --sharedir "$(SHAREDIR)" \
+               --app-lib "$(APILIB)" --ucore-lib "$(UCORE_RLIB)"
+ifneq ($(strip $(DESTDIR)),)
+INSTALL_ARGS += --destdir "$(DESTDIR)"
+endif
+ifeq ($(INSTALL_DEV),0)
+INSTALL_ARGS += --no-dev
+endif
+ifeq ($(UNINSTALL_FORCE),1)
+UNINSTALL_ARGS = --force
+endif
+
+install: $(BIN) $(APILIB) $(UCORE_RLIB) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN) $(INSTALLER_BIN)
+	$(INSTALLER_BIN) install $(INSTALL_ARGS)
+
+uninstall: $(INSTALLER_BIN)
+	$(INSTALLER_BIN) uninstall $(INSTALL_ARGS) $(UNINSTALL_ARGS)
 
 clean:
-	rm -rf $(OBJDIR) $(DEBUGDIR) $(UCORE_RS_DIR)/target
+	rm -rf $(OBJDIR) $(DEBUGDIR) $(UCORE_RS_DIR)/target $(INSTALLER_RS_DIR)/target
 	rm -f src/*.o $(BIN) $(DEBUGBIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN) $(TESTBIN)
 	$(MAKE) -C $(HALDIR) clean
 
 -include $(DEP)
 
-.PHONY: all debug run hal plugins test test-net test-bios test-bios-gui \
+.PHONY: all debug run hal plugins test test-install test-net test-bios test-bios-gui \
         bios install uninstall clean

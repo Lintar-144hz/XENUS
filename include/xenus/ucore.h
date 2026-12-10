@@ -28,6 +28,7 @@ extern "C" {
 #define XENUS_CORE_MAX_APPS     128
 #define XENUS_CORE_MAX_SERVICES 48
 #define XENUS_CORE_MAX_MODULES  16
+#define XENUS_CORE_MAX_LAUNCHED 16
 #define XENUS_CORE_LOG_RING     128
 #define XENUS_CORE_EVENT_RING   64
 #define XENUS_CORE_EVENT_SUBS   16
@@ -141,6 +142,14 @@ typedef struct {
     uint64_t started_ms;
 } xenus_core_module_t;
 
+/* Child launched by the Universal Application Runner (bounded registry). */
+typedef struct {
+    int pid;
+    int detached;
+    uint64_t started_ms;
+    char program[XENUS_CORE_NAME];
+} xenus_core_launch_t;
+
 typedef struct {
     uint64_t seq;
     uint32_t time_ms;
@@ -243,6 +252,7 @@ xenus_core_status_t xenus_core_process_action(int pid,
                                             xenus_core_proc_action_t action);
 const char *xenus_core_process_action_name(xenus_core_proc_action_t action);
 int xenus_core_process_is_critical(int pid);
+int xenus_core_process_launched(xenus_core_launch_t *out, int max);
 
 /* ---------------------------------------------------------- applications */
 

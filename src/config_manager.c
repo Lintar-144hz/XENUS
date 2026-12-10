@@ -10,6 +10,7 @@
  * file, fsync and rename so a crash cannot leave a truncated config behind.
  */
 #include <xenus/config_manager.h>
+#include <xenus/safe.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -125,23 +126,7 @@ int xenus_cfg_key_is_secret(const char *key)
 
 static int parse_int(const char *s, int *out)
 {
-    char *end;
-    long n;
-
-    if (!s || !*s)
-        return 0;
-    errno = 0;
-    n = strtol(s, &end, 10);
-    if (errno != 0 || end == s)
-        return 0;
-    while (*end && isspace((unsigned char)*end))
-        end++;
-    if (*end)
-        return 0;
-    if (n < INT_MIN || n > INT_MAX)
-        return 0;
-    *out = (int)n;
-    return 1;
+    return xenus_safe_parse_int(s, out);
 }
 
 static int parse_bool(const char *s, int *out)
@@ -287,7 +272,7 @@ const char *xenus_cfg_type_name(xenus_cfg_type_t type)
 int xenus_cfg_define(xenus_config_manager_t *m, const xenus_cfg_spec_t *spec)
 {
     xenus_cfg_entry_t *e;
-    char normalised[XENUS_CFG_VALUE_LEN];
+    char normalised[XENUS_CFG_VALUE_LEN] = {0};
 
     if (!m || !spec) {
         set_error(m, "define: missing manager or spec");
@@ -446,7 +431,7 @@ static int read_layer(xenus_config_manager_t *m, const char *path, int user,
     while (fgets(line, sizeof(line), f)) {
         char *s, *eq, *key, *val;
         xenus_cfg_entry_t *e;
-        char normalised[XENUS_CFG_VALUE_LEN];
+        char normalised[XENUS_CFG_VALUE_LEN] = {0};
 
         lineno++;
         s = trim(line);
@@ -611,7 +596,7 @@ int xenus_cfg_get_bool(const xenus_config_manager_t *m, const char *key,
 static int store_user(xenus_config_manager_t *m, xenus_cfg_entry_t *e,
                       const char *value)
 {
-    char normalised[XENUS_CFG_VALUE_LEN];
+    char normalised[XENUS_CFG_VALUE_LEN] = {0};
 
     if (!normalise(e, value, normalised, sizeof(normalised))) {
         set_error(m, "set: invalid %s value for '%s'",

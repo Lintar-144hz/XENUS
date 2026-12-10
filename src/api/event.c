@@ -3,6 +3,10 @@
  *
  * Fixed storage only: a ring of events plus a subscriber table, so posting
  * can never allocate, fail halfway, or leave a dangling pointer behind.
+ *
+ * NOTE: this C implementation is no longer built.  The same ABI and semantics
+ * now live in `rust/ucore/src/api_event.rs`; this file is retained as a
+ * reference/rollback copy after the Rust version passed the App API tests.
  */
 #include <xenus/event.h>
 

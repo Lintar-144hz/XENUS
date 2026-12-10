@@ -1,0 +1,24 @@
+[package]
+name = "xenus-installer"
+version = "1.0.0"
+edition = "2021"
+description = "Native installation manager for XENUS"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "xenus-installer"
+path = "src/main.rs"
+
+# No external crates: the installer must build offline on Ubuntu/Fedora ARM64.
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

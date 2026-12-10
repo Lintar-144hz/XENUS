@@ -66,6 +66,11 @@ Process actions are `XENUS_PROC_TERM`, `XENUS_PROC_KILL`, `XENUS_PROC_STOP` and
 `XENUS_PROC_CONT`. `xenus_core_process_is_critical()` lets a caller refuse to
 signal PID 1 and friends.
 
+`xenus_core_process_launched()` returns the bounded (16-entry) registry of
+children started by the Universal Application Runner, including PID, detached
+flag, timestamp and program name. Application launching uses the runner's direct
+`fork`+`execv` path instead of a shell; see [`RUNNER.md`](RUNNER.md).
+
 ## Hardware honesty
 
 `xenus_core_hardware_t` carries both a state and a value for every capability:

@@ -22,7 +22,6 @@ pub const F_OK: c_int = 0;
 pub const X_OK: c_int = 1;
 pub const W_OK: c_int = 2;
 pub const O_RDONLY: c_int = 0;
-pub const O_RDWR: c_int = 2;
 pub const O_NONBLOCK: c_int = 0o4000;
 pub const F_SETFL: c_int = 4;
 pub const POLLIN: c_short = 0x001;
@@ -89,7 +88,6 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn setpgid(pid: c_int, pgid: c_int) -> c_int;
-    fn setsid() -> c_int;
     fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
     fn _exit(status: c_int) -> !;
 }
@@ -211,8 +209,14 @@ impl<const N: usize> Buf<N> {
 }
 
 pub fn getenv_bytes(name: &[u8]) -> Option<&'static [u8]> {
-    let key = CString::new(name).ok()?;
-    let p = unsafe { getenv(key.as_ptr()) };
+    // Environment names are short literals; build the NUL-terminated key on
+    // the stack instead of allocating a CString on every lookup.
+    let mut key = [0u8; 64];
+    if name.is_empty() || name.len() >= key.len() || name.contains(&0) {
+        return None;
+    }
+    key[..name.len()].copy_from_slice(name);
+    let p = unsafe { getenv(key.as_ptr() as *const c_char) };
     unsafe { cstr(p) }
 }
 
@@ -619,40 +623,6 @@ pub fn run_capture(argv: &[&[u8]], out: &mut [u8], timeout_ms: i32) -> i32 {
 pub fn run_silent(argv: &[&[u8]], timeout_ms: i32) -> i32 {
     let mut tmp = [0u8; 256];
     run_capture(argv, &mut tmp, timeout_ms)
-}
-
-pub fn spawn_detached(cmd: &[u8]) -> bool {
-    let c = match CString::new(cmd) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let child = unsafe { fork() };
-    if child < 0 {
-        return false;
-    }
-    if child == 0 {
-        unsafe {
-            setsid();
-            let null = open(b"/dev/null\0".as_ptr() as *const c_char, O_RDWR);
-            if null >= 0 {
-                dup2(null, STDIN_FILENO);
-                dup2(null, STDOUT_FILENO);
-                dup2(null, STDERR_FILENO);
-                if null > STDERR_FILENO {
-                    close(null);
-                }
-            }
-            let args: [*const c_char; 4] = [
-                b"sh\0".as_ptr() as *const c_char,
-                b"-c\0".as_ptr() as *const c_char,
-                c.as_ptr(),
-                ptr::null(),
-            ];
-            execv(b"/bin/sh\0".as_ptr() as *const c_char, args.as_ptr());
-            _exit(127);
-        }
-    }
-    true
 }
 
 pub fn kill_pid(pid: i32, sig: i32) -> Result<(), i32> {

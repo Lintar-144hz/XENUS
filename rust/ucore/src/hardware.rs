@@ -629,8 +629,20 @@ pub fn brightness_set(percent: i32) -> i32 {
         path.push_str("/brightness");
         let mut value = Buf::<32>::new();
         let target = (percent as u64) * max / 100;
-        let text = format!("{}", target);
-        value.push_bytes(text.as_bytes());
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        let mut v = target;
+        if v == 0 {
+            at -= 1;
+            digits[at] = b'0';
+        } else {
+            while v > 0 {
+                at -= 1;
+                digits[at] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+        }
+        value.push_bytes(&digits[at..]);
         if !write_line(path.as_path(), value.as_slice()) {
             continue;
         }

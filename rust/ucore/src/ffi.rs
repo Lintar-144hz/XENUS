@@ -112,6 +112,18 @@ pub unsafe extern "C" fn xenus_core_process_is_critical(pid: i32) -> i32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn xenus_core_process_launched(
+    out: *mut Launch,
+    max: i32,
+) -> i32 {
+    if out.is_null() || max <= 0 {
+        return 0;
+    }
+    let slice = core::slice::from_raw_parts_mut(out, max as usize);
+    process::launched(slice, max)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn xenus_core_apps(out: *mut App, max: i32) -> i32 {
     if out.is_null() || max <= 0 {
         return 0;

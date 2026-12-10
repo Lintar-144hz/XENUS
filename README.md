@@ -63,7 +63,7 @@ with **Termux:X11** as the X server, and portable to ordinary Linux desktops.
 | | |
 |---|---|
 | **Version** | 0.2 |
-| **Language** | C11 |
+| **Language** | C11 + Rust (UCore, App event bus, bounded safety helpers) |
 | **Display stack** | Xlib (core X11 only) |
 | **Build system** | GNU Make |
 | **Process model** | One process · one thread · one `poll()` loop |
@@ -79,6 +79,8 @@ with **Termux:X11** as the X server, and portable to ordinary Linux desktops.
 |---|---|
 | [`docs/XENUS_APP_API.md`](docs/XENUS_APP_API.md) | App API, event queue, windows, notifications and plugin ABI |
 | [`docs/UCORE.md`](docs/UCORE.md) | UCore runtime, snapshots, registries, events and hardware probe |
+| [`docs/RUNNER.md`](docs/RUNNER.md) | Universal Application Runner, direct exec, CLI and Alt+F2 |
+| [`docs/XFCE_REFERENCE.md`](docs/XFCE_REFERENCE.md) | XFCE functional reference, licensing policy and phased roadmap |
 | [`docs/BIOS.md`](docs/BIOS.md) | XENUS BIOS / X-FIRM pages and recovery boundaries |
 | [`config/xenus-config.sample`](config/xenus-config.sample) | Annotated configuration template |
 
@@ -147,7 +149,18 @@ searchable (type to filter, arrows to move, `Enter` runs, `Esc` closes),
 </td></tr>
 <tr><td><b>Command launcher</b></td><td>
 
-`Alt+F2`, runs a command or opens a URL in the detected browser.
+`Alt+F2`, runs a command or opens a URL in the detected browser. Commands are
+executed directly by the Universal Application Runner; prefix `!` to request a
+shell explicitly.
+
+</td></tr>
+<tr><td><b>Universal Application Runner</b></td><td>
+
+`xenus run <application> [arguments…]` starts GUI or CLI programs with direct
+`fork`+`execv`, resolving executables through `PATH`, absolute or relative
+paths. It propagates CLI exit status, supports detached GUI launches, records
+children in the UCore process manager, and uses `/bin/sh -c` only with
+`--shell`. See [`docs/RUNNER.md`](docs/RUNNER.md).
 
 </td></tr>
 <tr><td><b>Desktop menu</b></td><td>
@@ -237,11 +250,12 @@ the file manager or desktop; with unsaved changes, a second close discards them.
 </td></tr>
 <tr><td><b>UCore</b></td><td>
 
-The dependency-free hybrid C runtime inside the XENUS process (no daemon, no
-threads): sysinfo/load/procfs process snapshots, the freedesktop app registry,
-service and module registries, a bounded log ring, an event bus and an honest
-hardware probe. The event loop calls `xenus_core_tick()`; see
-`include/xenus/ucore.h` and `docs/UCORE.md`.
+The dependency-free Rust runtime inside the XENUS process (no daemon, no
+threads, no external crates): sysinfo/load/procfs process snapshots, the
+freedesktop app registry, service and module registries, a bounded log ring, an
+event bus and an honest hardware probe. The only C part of UCore is the
+four-line variadic log shim. The event loop calls `xenus_core_tick()`; see
+`include/xenus/ucore.h`, `rust/ucore/` and `docs/UCORE.md`.
 
 </td></tr>
 <tr><td><b>Workspaces</b></td><td>
@@ -331,6 +345,10 @@ test.
 
 ### In Development
 
+- **XFCE-referenced workflow.** The Universal Application Runner is complete;
+  session management, xfconf-style channels, panel plugins, full settings pages,
+  notifications, wallpaper and file-management parity are tracked as phases in
+  [`docs/XFCE_REFERENCE.md`](docs/XFCE_REFERENCE.md).
 - **HAL ↔ desktop integration.** The library builds, is tested, and detects this
   device's hardware, but `src/` does not link it yet. The panel's status glyphs
   are still drawn from fixed shapes, not from HAL data.
@@ -370,7 +388,8 @@ Not implemented yet — see [Roadmap](#roadmap).
 | **Missing program** | A Plasma-style notice dialog tells you what to install instead of failing silently |
 | **Desktop menu** | Right click on the wallpaper: terminal, editor, file manager, browser, Run…, Applications, New Folder, New File, Refresh, Control Center, System Center, Notifications, Security Center, Log out |
 | **Desktop shortcuts** | `~/Desktop` on the wallpaper: click selects, double click opens (a `*.desktop` entry runs its `Exec=`), right click = icon menu, drag = rearrange (saved in `~/.local/share/xenus/desktop.layout`); installed applications are shown as icons on the left half (`desktop_apps=1`) |
-| **Command launcher** | `Alt+F2` — runs a command, or opens a URL (`example.com`, `https://…`) in the detected browser |
+| **Command launcher** | `Alt+F2` — runs a command through the Universal Application Runner, or opens a URL (`example.com`, `https://…`) in the detected browser; `!command` is the explicit shell form |
+| **Universal Application Runner** | `xenus run` starts GUI and CLI programs directly (`fork`+`execv`), with PATH/absolute/relative resolution, argv arguments, exit-status propagation, detached GUI mode, UCore process events and an explicit-only `--shell` |
 | **Terminal** | `Alt+Enter` — starts the external terminal from `terminal=` or the first supported emulator found on `PATH` |
 | **File manager** | `Alt+E` — built in, Finder-inspired: toolbar with Back / Forward / Up / New Folder / Refresh, path field, live search filter, Name/Size/Kind column headers, Favorites + Locations sidebar (Home, Desktop, Documents, …), navigate, rename (`F2`), delete, new folder, right-click menu, hidden files (`Ctrl+H`), clear errors for unreadable folders |
 | **Text editor** | Native editor window: UTF-8 byte storage, 4 MiB limit, cursor handling, `Ctrl+S` save, `Ctrl+Q` close, status line; opens text files from the file manager or desktop |
@@ -404,7 +423,7 @@ Extra EWMH support: `_NET_ACTIVE_WINDOW`, `_NET_CLIENT_LIST`, `_NET_SUPPORTED`,
 | `Alt` + right-drag | Resize a window |
 | `Alt+D` | Show desktop |
 | `Alt+Space` | Application menu |
-| `Alt+F2` | Command launcher |
+| `Alt+F2` | Command launcher / Run Dialog (prefix `!` for explicit shell) |
 | `Alt+Enter` | Detected terminal |
 | `Alt+E` | File manager |
 | `Alt+I` | Settings |
@@ -443,9 +462,17 @@ xenus/
 │   └── BIOS.md                XENUS BIOS (X-FIRM) setup environment
 ├── include/xenus/             public App API headers
 │   ├── app.h  event.h  plugin.h  window.h  notification.h  common.h
-│   ├── config.h  config_manager.h  net.h  ucore.h  bios.h
-│   └── security.h  security_bait.h  security_mirage.h  security_resource.h
+│   ├── config.h  config_manager.h  net.h  ucore.h  bios.h  runner.h
+│   ├── security.h  security_bait.h  security_mirage.h  security_resource.h
+│   └── safe.h                internal bounded-copy/parse C ABI (Rust impl)
 ├── plugins/example/           example plugin (built by `make plugins`)
+├── rust/ucore/                Rust UCore, App event bus, safety helpers
+│   ├── src/api_event.rs       App API event ring (C ABI, fixed 64/32)
+│   ├── src/safe.rs            bounded copy/parse/verifier helpers
+│   ├── src/process.rs         /proc snapshots + direct per-PID lookup
+│   ├── src/runner.rs          Universal Application Runner (direct exec)
+│   ├── src/events.rs          UCore's own event ring
+│   └── src/ffi.rs, types.rs   C ABI boundary and repr(C) layout checks
 ├── src/                       the desktop itself — one process
 │   ├── xenus.h                shared types, config struct, prototypes
 │   ├── main.c                 X connection, setup, poll() loop, signals, lock
@@ -471,7 +498,7 @@ xenus/
 │   ├── system_center.c        System Center application (UCore-backed)
 │   ├── control_center.c       Android-inspired quick settings panel
 │   ├── notification_center.c  notification history + unread badge
-│   ├── core/                  UCore runtime (auth, sysinfo, proc, apps, events)
+│   ├── core/                  auth + variadic log shim (UCore lives in Rust)
 │   ├── bios/                  standalone BIOS engine, Xlib setup UI, xfirm
 │   ├── recovery/              xrecovery account-recovery CLI
 │   ├── api/                   App API implementation (libxenusapp.a)
@@ -489,7 +516,8 @@ xenus/
 ├── tests/                     X11 and headless test suites
 │   ├── run_tests.sh           Xvfb suite (timeout-guarded by make)
 │   ├── api_test.c             App API tests (headless, 304 checks)
-│   ├── ucore_test.c           UCore tests (43 checks)
+│   ├── ucore_test.c           UCore tests (86 checks)
+│   ├── runner_test.c          runner tests (21 checks, headless)
 │   ├── bios_test.c            BIOS engine tests (48 checks)
 │   ├── bios_ui_test.sh        BIOS under Xvfb (optional end-to-end suite)
 │   ├── security_test.c        security boundary tests (197 checks)
@@ -519,6 +547,9 @@ flowchart LR
     L --> UC[UCore runtime]
     UC --> PROCFS[(procfs · sysfs)]
     UC --> REG[/usr/share/applications/]
+    L --> RUN[Universal Runner]
+    RUN --> EXEC[(fork + execv · PATH)]
+    RUN --> UC
     L --> CFG[Config Manager]
     CFG --> FILE[(~/.config/xenus/config)]
     L --> API[App API · plugins]
@@ -538,7 +569,7 @@ All removed by `make clean`.
 | `build/plugins/*.so` | `make plugins` (example + test plugins) |
 | `xenus` | `make` |
 | `xenus-bios`, `xfirm`, `xrecovery` | `make` |
-| `tests/testclient`, `rootpixel`, `screenshot`, `api_test`, `ucore_test`, `bios_test`, `security_test`, `cache_test`, `config_manager_test` | `make` |
+| `tests/testclient`, `rootpixel`, `screenshot`, `api_test`, `ucore_test`, `bios_test`, `security_test`, `cache_test`, `config_manager_test`, `auth_test`, `memory_safety_test` | `make` |
 | `tests/net_test` | `make test-net` |
 | `build-debug/`, `xenus-debug` | `make debug` |
 | `hal/src/**/*.o`, `hal/libhal.a`, `hal/tests/hal_smoke`, `hal/tests/hal_info` | `make hal` / `make test` |
@@ -579,6 +610,68 @@ flowchart LR
 The sandbox is a launch-policy and resource-limit layer, not a container or VM.
 Applications still run as the same user, and core X11 provides no per-client
 isolation. See [Limitations](#limitations) for the threat-model boundaries.
+
+### Memory safety: Rust migration
+
+The migration is incremental and keeps every public C header and ABI intact.
+C remains responsible for X11, the window manager and the UI; risky fixed-buffer
+logic moves to Rust behind the same C symbols, so there is never a second
+implementation running at the same time.
+
+| Priority component | Rust responsibility | C responsibility (unchanged API) |
+|---|---|---|
+| **Event bus** | Entire App API ring (`api_event.rs`): 64-slot queue, 32 subscribers, wildcard dispatch, timestamps | Header/ABI only; `src/api/event.c` was removed from the build after tests passed |
+| **Plugin loader** | Bounded metadata copy (`safe.rs`), so plugin-supplied strings cannot overrun name/version/description | `dlopen`/`dlsym`, ABI/version gate, trust checks, lifecycle |
+| **Process management** | `/proc` parsing, snapshots, direct `xenus_core_process_get()` lookup (`process.rs`) | Public `ucore.h` wrappers only |
+| **Configuration parser** | Strict bounded integer parsing (`safe.rs`); value normalization remains in C with zero-initialized buffers | File I/O, schema, atomic writes, layering |
+| **Authentication** | yescrypt format validation, bounded constant-time comparison, recovery-key validation (`safe.rs`) | `O_NOFOLLOW` file I/O, permissions, rate limit, `libcrypt` verification |
+
+Security fixes included in this migration:
+
+* `src/config.c` no longer probes `line[keylen]` when a caller-supplied key is
+  longer than the 640-byte line buffer (removed an out-of-bounds read).
+* Config Manager normalization buffers are zero-initialized before use, so
+  partially filled values are never copied as uninitialized bytes.
+* `xenus_auth_init()` now fails closed when `.auth` is insecure, symlinked or
+  malformed **even if** `.auth_state` claims authentication is enabled; an
+  enabled account without a readable verifier is rejected. This was a real
+  fail-open bug exposed by the existing tampering tests.
+* Event posting copies the full value object, so queued events never retain a
+  pointer into caller stack memory.
+
+#### `unsafe` policy
+
+* `unsafe` is confined to the C ABI boundary (`#[no_mangle] extern "C"`),
+  `repr(C)` layout assertions, and documented libc calls.
+* Every FFI pointer is null-checked before dereference; string helpers take an
+  explicit maximum length so a missing NUL cannot walk past the buffer.
+* The event bus validates the type and pointer on every post; subscriber
+  callbacks are the only opaque pointers stored, and they are never
+  dereferenced by Rust.
+* The crate is `panic = "abort"`: a Rust panic never unwinds into C.
+* Only `std` is used; there are no third-party crates.
+
+#### RAM and hot-path work
+
+* Fixed-size arrays and rings replace growable containers; the App event queue
+  and UCore event/log rings never allocate on post/tick.
+* `xenus_core_tick()` performs no heap allocation; environment lookups use a
+  stack buffer instead of `CString`, and brightness writes no longer allocate a
+  `format!` string.
+* `xenus_core_process_get()` reads only `/proc/<pid>` instead of building and
+  sorting a 256-entry snapshot on the stack.
+* UCore process history is explicitly reset on `xenus_core_init()`, so a
+  re-initialization cannot reuse stale ticks.
+
+#### Remaining risks
+
+* Plugins are native `.so` files running in-process; Rust cannot make their
+  own code memory-safe. The ABI/trust gate remains the boundary.
+* `libcrypt`/yescrypt is still C. Its inputs and outputs are now bounded and
+  validated before use.
+* X11, the WM and the UI are deliberately outside this migration.
+* The single-threaded global state relies on XENUS's one-process/one-thread
+  architectural invariant.
 
 ---
 
@@ -791,6 +884,24 @@ Or run the binary directly:
 **An X server is required**: XENUS calls `XOpenDisplay(NULL)`, so `$DISPLAY`
 must be set. Without one it exits with `cannot open display ''`.
 
+### Universal Application Runner
+
+`xenus run` works without starting the desktop (and without an X server for CLI
+programs):
+
+```sh
+./xenus run firefox                     # GUI, run in the foreground
+./xenus run mpv --fullscreen video.mkv  # arguments go to the application
+./xenus run ./build/my-tool --verbose   # relative path
+./xenus run -d firefox                  # detached, prints the PID
+./xenus run --shell 'echo $HOME | wc -c' # explicit shell only
+```
+
+The runner resolves `PATH`/absolute/relative executables itself and calls
+`fork`+`execv`; it never inserts a shell unless `--shell` is requested. In the
+Alt+F2 dialog, prefix a line with `!` for the explicit shell form. See
+[`docs/RUNNER.md`](docs/RUNNER.md).
+
 ### XENUS BIOS
 
 ```sh
@@ -840,16 +951,24 @@ make test
 |---|---:|---|
 | HAL | 182 | hardware probe and graceful unavailable states |
 | Cache | 20 | registration, trimming, bounds |
-| UCore | 43 | lifecycle, sysinfo, process/app/service snapshots, events |
+| UCore | 86 | lifecycle, sysinfo, process/app/service snapshots, events |
+| Runner | 21 | PATH/absolute resolution, direct argv exec, explicit shell, exit status, detached launch, UCore registry |
 | BIOS | 48 | defaults, staged apply, validation, atomic store, backups |
 | Config Manager | 366 | schema, layering, validation, atomic writes |
+| Auth | 101 | set/verify, throttling, tampering, symlinks, fail-closed init |
+| Memory safety | 160 | event ring limits, bounded parse/copy, oversized keys/values |
 | App API | 304 | lifecycle, events, notifications, windows, plugins |
 | Security | 197 | spawn gate, trust, policy, sandbox, audit, decoys |
 | XENUS on Xvfb | 179 | the desktop itself, end to end |
 | Net API | 55 | address parsing, bounds, availability (`make test-net`) |
 
-That is **1,394 checks** across all suites. `make test` runs everything except
+That is **1,719 checks** across all suites. `make test` runs everything except
 the Net API suite, which is intentionally separate.
+
+On the ARM64/PRoot reference image, the HAL `kgsl` probe (3 checks) and six
+Xvfb dock/geometry assertions fail identically on unmodified `HEAD`; all suites
+covering the Rust migration (UCore, App API, Config Manager, Auth, Memory
+Safety, Security) pass.
 
 The Xvfb suite covers startup and single-instance locking, menu bar and dock
 geometry, background colour, window mapping and borders, `_NET_CLIENT_LIST`,
@@ -999,25 +1118,34 @@ instead and reports whatever that machine actually exposes.
 ## Roadmap
 
 Already shipped — see [Current Status](#current-status): window management,
-the Harbor shell, application menu, command launcher, file manager, text editor,
-settings, security layer, UCore-backed centers, locking and recovery,
-configuration, tests, and the HAL library.
+the Harbor shell, application menu, command launcher, universal application
+runner, file manager, text editor, settings, security layer, UCore-backed
+centers, locking and recovery, configuration, tests, and the HAL library.
+
+XFCE is the functional reference for the next desktop-workflow phases —
+session management, configuration channels, panel plugins, menu, settings,
+notifications, wallpaper and file management. The component mapping, licensing
+rules and acceptance gates are in
+[`docs/XFCE_REFERENCE.md`](docs/XFCE_REFERENCE.md). The native XENUS WM is not
+replaced by XFWM4.
 
 Planned next, in rough order:
 
-1. **HAL integration** — link `libhal.a` into `xenus` and drive the panel's
+1. **Session management** — XDG autostart metadata, logout dialog, bounded
+   save/restore, no new daemon.
+2. **Configuration channels** — extend the Config Manager with XFCE-like
+   namespaces while keeping typed validation and atomic writes.
+3. **Panel modules** — separable launchers, window buttons, workspace switcher
+   and a real `_NET_SYSTEM_TRAY` / XEmbed host.
+4. **Settings pages** — Display, Input, Sound, Applications, System, Security,
+   Android Integration and About wired to live subsystems.
+5. **Notifications** — optional freedesktop notification service on top of the
+   existing App API ring.
+6. **HAL integration** — link `libhal.a` into `xenus` and drive the panel's
    status glyphs from real data (volume, network, adapter state).
-2. **Remaining Settings pages** — wire Display, Input, Sound, Applications,
-   System, Security, Android Integration and About to live subsystems.
-3. **System tray** — implement `_NET_SYSTEM_TRAY` / XEmbed so real tray
-   applications can dock; replace the decorative glyphs.
-4. **Terminal** — an optional built-in terminal emulator, while keeping external
-   programs detected from `PATH`.
-5. **Clipboard** — `XFixes` selection ownership and a paste helper.
-6. **Power and network integration** — battery/AC state and link state; this
-   needs new HAL modules, since the HAL currently covers GPU, Bluetooth and
-   audio only.
-7. **Packaging** — a `.desktop` session entry and a man page.
+7. **Terminal and clipboard** — an optional built-in terminal and X11 selection
+   support.
+8. **Packaging** — a `.desktop` session entry and a man page.
 
 ---
 

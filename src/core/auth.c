@@ -27,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <xenus/safe.h>
 #include <xenus/ucore.h>
 
 #define AUTH_FILE ".auth"
@@ -81,50 +82,19 @@ static int auth_password_ok(const char *password)
     return len >= 8 && len <= AUTH_MAX_PASSWORD;
 }
 
+/*
+ * The verifier format check and the constant-time comparison live in Rust
+ * (`rust/ucore/src/safe.rs`) where every scan is bounded.  These wrappers keep
+ * the call sites readable and the C-side ownership rules unchanged.
+ */
 static int auth_hash_valid(const char *hash)
 {
-    size_t len, i;
-
-    if (!hash || strncmp(hash, "$y$", 3) != 0)
-        return 0;
-
-    len = strlen(hash);
-    if (len < 12 || len >= AUTH_HASH_SIZE)
-        return 0;
-
-    for (i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)hash[i];
-
-        if ((c >= '0' && c <= '9') ||
-            (c >= 'A' && c <= 'Z') ||
-            (c >= 'a' && c <= 'z') ||
-            c == '$' || c == '.' || c == '/')
-            continue;
-        return 0;
-    }
-
-    /* yescrypt is $y$<params>$<salt>$<hash> */
-    return strchr(hash + 3, '$') != NULL;
+    return xenus_safe_hash_valid(hash, AUTH_HASH_SIZE);
 }
 
 static int auth_ct_equal(const char *a, const char *b)
 {
-    size_t la, lb, i;
-    unsigned char diff = 0;
-
-    if (!a || !b)
-        return 0;
-
-    la = strlen(a);
-    lb = strlen(b);
-
-    if (la != lb)
-        return 0;
-
-    for (i = 0; i < la; i++)
-        diff |= (unsigned char)(a[i] ^ b[i]);
-
-    return diff == 0;
+    return xenus_safe_ct_equal(a, b, AUTH_HASH_SIZE);
 }
 
 /* -------------------------------------------------------------- secure IO -- */
@@ -547,19 +517,30 @@ int xenus_auth_init(void)
     if (state_result < 0)
         return -1;
 
+    /*
+     * Fail closed on an insecure or malformed verifier, even when an earlier
+     * state file claims authentication is enabled.  Accepting the file here
+     * would leave a locked session whose only verifier cannot be read.
+     */
+    if (result < 0)
+        return -1;
+
     if (state_result == 0) {
         /*
          * Legacy installation:
          * - valid verifier: migrate to explicit enrollment state
-         * - malformed/inaccessible verifier: fail closed
          * - absent verifier: genuine first-run candidate
          */
-        if (result == 1 || result < 0) {
+        if (result == 1) {
             if (auth_state_write(1) != 0)
                 return -1;
             state_result = 1;
         }
     }
+
+    /* An enabled account must have a readable verifier. */
+    if (state_result == 1 && result != 1)
+        return -1;
 
     auth.enabled = state_result == 1;
     auth.locked = auth.enabled;
@@ -775,21 +756,7 @@ static int auth_generate_recovery_key(char *out, size_t size)
 
 static int auth_recovery_key_valid(const char *key)
 {
-    size_t i;
-
-    if (!key || strlen(key) != 64)
-        return 0;
-
-    for (i = 0; i < 64; i++) {
-        char c = key[i];
-
-        if (!((c >= '0' && c <= '9') ||
-              (c >= 'a' && c <= 'f') ||
-              (c >= 'A' && c <= 'F')))
-            return 0;
-    }
-
-    return 1;
+    return xenus_safe_recovery_key_valid(key, 65);
 }
 
 int xenus_auth_set_password_recoverable(

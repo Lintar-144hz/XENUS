@@ -104,6 +104,8 @@ pub struct ProcState {
     pub hist: [ProcHist; MAX_PROC],
     pub hist_n: i32,
     pub last_total: u64,
+    pub launched: [Launch; MAX_LAUNCHED],
+    pub launched_n: i32,
 }
 
 impl ProcState {
@@ -112,6 +114,8 @@ impl ProcState {
             hist: [ZERO_PROC_HIST; MAX_PROC],
             hist_n: 0,
             last_total: 0,
+            launched: [ZERO_LAUNCH; MAX_LAUNCHED],
+            launched_n: 0,
         }
     }
 }

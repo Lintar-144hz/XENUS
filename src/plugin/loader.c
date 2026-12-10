@@ -3,6 +3,8 @@
  */
 #include "loader.h"
 
+#include <xenus/safe.h>
+
 #include <dlfcn.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -78,12 +80,10 @@ int xenus_loader_open(const char *path, xenus_loaded_plugin_t *out, char *err,
     /* v1-compatible from here on: keep the metadata for diagnostics even if
        validation below rejects the plugin (strings live in `out`, so they
        survive dlclose) */
-    snprintf(out->name, sizeof(out->name), "%s",
-             info->name ? info->name : "");
-    snprintf(out->version, sizeof(out->version), "%s",
-             info->version ? info->version : "");
-    snprintf(out->description, sizeof(out->description), "%s",
-             info->description ? info->description : "");
+    xenus_safe_copy(out->name, sizeof(out->name), info->name);
+    xenus_safe_copy(out->version, sizeof(out->version), info->version);
+    xenus_safe_copy(out->description, sizeof(out->description),
+                    info->description);
     out->abi_version = info->abi_version;
     out->api_major = info->api_major;
     out->api_minor = info->api_minor;

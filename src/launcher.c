@@ -4,6 +4,9 @@
 #include "xenus.h"
 #include "motion.h"
 
+#include <xenus/runner.h>
+#include <xenus/security.h>
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1238,21 +1241,67 @@ static int looks_like_url(const char *s)
     return 1;
 }
 
+static void cmd_run_line(const char *line, int flags)
+{
+    xenus_decision_t dec = XENUS_DECIDE_DENY;
+    int rc;
+
+    if (!line || !*line)
+        return;
+
+    /* Preserve the exec gate that every shell launch used to pass through.
+       Only a trusted, clean target may use the direct runner; restricted
+       targets stay on the existing sandboxed compatibility path. */
+    if (xenus_security_gate_exec(line, &dec) != XENUS_OK)
+        dec = XENUS_DECIDE_DENY;
+    if (dec == XENUS_DECIDE_DENY) {
+        msgbox_show("Run blocked",
+                    "The security policy refused this command.");
+        log_msg("run blocked by security policy: %s", line);
+        return;
+    }
+    if (dec != XENUS_DECIDE_ALLOW) {
+        spawn(line);
+        return;
+    }
+
+    rc = xenus_runner_spawn_line(line, flags | XENUS_RUN_DETACH);
+    if (rc < 0) {
+        char text[360];
+
+        snprintf(text, sizeof(text), "%s\n\nCommand: %s",
+                 xenus_runner_last_error(), line);
+        msgbox_show("Run failed", text);
+        log_msg("run failed (%s): %s", xenus_runner_last_error(), line);
+    }
+}
+
 static void cmd_submit(void)
 {
-    char run[400];
+    char run[512];
 
     if (cmd_buf[0] == '\0') {
         cmd_hide();
         return;
     }
     if (looks_like_url(cmd_buf)) {
-        snprintf(run, sizeof(run), "%s '%s'", sc.browser, cmd_buf);
-    } else {
-        snprintf(run, sizeof(run), "%s", cmd_buf);
+        char q[300];
+
+        shell_quote(q, sizeof(q), cmd_buf);
+        snprintf(run, sizeof(run), "%s %s", sc.browser, q);
+        cmd_hide();
+        cmd_run_line(run, 0);
+        return;
+    }
+    /* A leading '!' is the explicit shell request.  Everything else is
+       executed directly (no implicit sh -c, no expansion). */
+    if (cmd_buf[0] == '!') {
+        cmd_hide();
+        cmd_run_line(cmd_buf + 1, XENUS_RUN_SHELL);
+        return;
     }
     cmd_hide();
-    spawn(run);
+    cmd_run_line(cmd_buf, 0);
 }
 
 void cmd_key(XKeyEvent *ev)

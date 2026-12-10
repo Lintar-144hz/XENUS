@@ -38,11 +38,12 @@ unsafe extern "C" fn mod_notify_init() -> i32 {
 }
 
 fn bios_enabled(name: &[u8]) -> bool {
-    let c = match std::ffi::CString::new(name) {
-        Ok(c) => c,
-        Err(_) => return true,
-    };
-    unsafe { xenus_bios_runtime_ucore_enabled(c.as_ptr()) != 0 }
+    let mut key = [0u8; 64];
+    if name.is_empty() || name.len() >= key.len() {
+        return true;
+    }
+    key[..name.len()].copy_from_slice(name);
+    unsafe { xenus_bios_runtime_ucore_enabled(key.as_ptr() as *const c_char) != 0 }
 }
 
 pub fn init(config_path: Option<&[u8]>) -> i32 {
@@ -62,6 +63,7 @@ pub fn init(config_path: Option<&[u8]>) -> i32 {
 
     sys::refresh_info();
     sys::refresh_load();
+    crate::process::reset_history();
 
     modules::add(
         b"sysinfo",

@@ -238,19 +238,116 @@ pub fn snapshot(out: &mut [Proc], max: i32) -> i32 {
     n as i32
 }
 
+pub fn reset_history() {
+    let st = proc_state();
+    st.hist = [ZERO_PROC_HIST; MAX_PROC];
+    st.hist_n = 0;
+    st.last_total = 0;
+    st.launched = [ZERO_LAUNCH; MAX_LAUNCHED];
+    st.launched_n = 0;
+}
+
+/// Remember a child launched by the Universal Application Runner.
+///
+/// This is a bounded registry owned by the process manager; it is not a
+/// scheduler and never polls.  Entries are informational so System Center and
+/// UCore consumers can attribute launched children to XENUS.
+pub fn note_launch(pid: i32, program: &[u8], detached: bool) {
+    if pid <= 0 || program.is_empty() {
+        return;
+    }
+    let st = proc_state();
+    if st.launched_n >= MAX_LAUNCHED as i32 {
+        for i in 1..MAX_LAUNCHED {
+            st.launched[i - 1] = st.launched[i];
+        }
+        st.launched_n = MAX_LAUNCHED as i32 - 1;
+    }
+    let slot = st.launched_n as usize;
+    let mut entry = ZERO_LAUNCH;
+    entry.pid = pid;
+    entry.detached = if detached { 1 } else { 0 };
+    entry.started_ms = now_ms();
+    let name = &program[..cstr_len(program)];
+    copy_cstr(&mut entry.program, name);
+    st.launched[slot] = entry;
+    st.launched_n += 1;
+}
+
+pub fn launched(out: &mut [Launch], max: i32) -> i32 {
+    if max <= 0 || out.is_empty() {
+        return 0;
+    }
+    let st = proc_state();
+    let mut i = 0i32;
+    while i < st.launched_n && i < max {
+        out[i as usize] = st.launched[i as usize];
+        i += 1;
+    }
+    i
+}
+
 pub fn get(pid: i32, out: &mut Proc) -> i32 {
     if pid <= 0 {
         return ERR_ARG;
     }
-    let mut list = [ZERO_PROC; MAX_PROC];
-    let n = snapshot(&mut list, MAX_PROC as i32);
-    for i in 0..n as usize {
-        if list[i].pid == pid {
-            *out = list[i];
-            return OK;
-        }
+
+    // Read just the requested process instead of building (and sorting) a
+    // full 256-entry snapshot on the stack.  System Center detail views call
+    // this often and must not pay for the whole /proc walk.
+    let stat_path = proc_path(pid, b"/stat");
+    let mut stat = [0u8; 512];
+    if read_line(stat_path.as_path(), &mut stat).is_none() {
+        return ERR_UNAVAILABLE;
     }
-    ERR_UNAVAILABLE
+    let stat_len = cstr_len(&stat);
+    let parsed = match parse_proc_stat(&stat[..stat_len]) {
+        Some(p) => p,
+        None => return ERR_UNAVAILABLE,
+    };
+
+    let total = system::cpu_total_ticks();
+    let dtotal = {
+        let st = proc_state();
+        if st.last_total != 0 && total > st.last_total {
+            total - st.last_total
+        } else {
+            0
+        }
+    };
+    let cpus = cpu_count();
+    let mut load = ZERO_LOAD;
+    let mem_total = if system::load(&mut load) == 0 {
+        load.mem.total_kb
+    } else {
+        0
+    };
+
+    let mut p = ZERO_PROC;
+    p.pid = pid;
+    p.name = parsed.name;
+    p.state = parsed.state as u8;
+    p.ppid = parsed.ppid;
+    p.threads = if parsed.threads > 0 { parsed.threads } else { 1 };
+    p.kernel_thread = if pid == 2 || parsed.ppid == 2 { 1 } else { 0 };
+    p.uid = read_uid(pid);
+    let ticks = parsed.utime.wrapping_add(parsed.stime);
+    p.cpu_ticks = ticks;
+    if dtotal > 0 {
+        let old = hist_lookup(pid);
+        let dt = ticks.saturating_sub(old);
+        p.cpu_percent = dt as f64 * 100.0 * cpus as f64 / dtotal as f64;
+    }
+    hist_store(pid, ticks);
+    if parsed.rss_pages > 0 {
+        p.rss_kb = parsed.rss_pages as u64 * page_kb();
+    }
+    if mem_total > 0 {
+        p.mem_percent = p.rss_kb as f64 * 100.0 / mem_total as f64;
+    }
+    read_cmdline(pid, &mut p.cmdline);
+    *out = p;
+    OK
 }
 
 pub fn action_name(action: i32) -> &'static [u8] {

@@ -314,7 +314,9 @@ else
     bad "command launcher opens"
 fi
 rm -f "$MARKER2"
-xdotool type --delay 20 "touch $MARKER2"
+# Explicit shell request: the Run Dialog only expands variables and shell
+# syntax behind the leading '!'.
+xdotool type --delay 20 "!touch $MARKER2"
 sleep 0.2
 xdotool key Return
 sleep 0.8

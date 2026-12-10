@@ -18,6 +18,7 @@
 #include <xenus/security_mirage.h>
 #include <xenus/security_resource.h>
 #include <xenus/ucore.h>
+#include <xenus/runner.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -699,14 +700,94 @@ static void cleanup(void)
 
 /* ------------------------------------------------------------------ main -- */
 
+static void runner_usage(int code)
+{
+    printf("XENUS Universal Application Runner\n"
+           "usage: xenus run [options] <application> [arguments...]\n\n"
+           "  -d, --detach   start detached and print the child PID\n"
+           "  -s, --shell    run through /bin/sh -c (explicit only)\n"
+           "  -h, --help     show this help\n"
+           "      --         stop parsing runner options\n\n"
+           "Applications are resolved through PATH, or may use an absolute\n"
+           "or relative path.  Arguments are passed directly with execv();\n"
+           "no shell expansion, pipes or redirection are performed unless\n"
+           "--shell is requested.\n\n"
+           "examples:\n"
+           "  xenus run firefox\n"
+           "  xenus run /usr/bin/mpv --fullscreen video.mkv\n"
+           "  xenus run ./build/tool --verbose\n"
+           "  xenus run --shell 'echo $HOME && date'\n");
+    exit(code);
+}
+
+static int runner_cli(int argc, char **argv)
+{
+    int flags = 0;
+    int i = 0;
+    int rc;
+
+    while (i < argc) {
+        const char *a = argv[i];
+
+        if (strcmp(a, "--") == 0) {
+            i++;
+            break;
+        }
+        if (strcmp(a, "-d") == 0 || strcmp(a, "--detach") == 0) {
+            flags |= XENUS_RUN_DETACH;
+        } else if (strcmp(a, "-s") == 0 || strcmp(a, "--shell") == 0) {
+            flags |= XENUS_RUN_SHELL;
+        } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            runner_usage(0);
+        } else if (a[0] == '-') {
+            fprintf(stderr, "xenus run: unknown option '%s'\n", a);
+            runner_usage(2);
+        } else {
+            break;
+        }
+        i++;
+    }
+
+    if (i >= argc) {
+        fprintf(stderr, "xenus run: missing application\n");
+        runner_usage(2);
+    }
+
+    /* UCore records the launch, emits a process event and keeps the bounded
+       child registry.  The runner works without a display, so this is safe
+       for `xenus run` from an SSH session or a regular terminal. */
+    (void)xenus_core_init(NULL);
+
+    if (flags & XENUS_RUN_DETACH)
+        rc = xenus_runner_spawn(argc - i, (const char *const *)(argv + i),
+                                flags);
+    else
+        rc = xenus_runner_run(argc - i, (const char *const *)(argv + i),
+                              flags);
+
+    xenus_core_shutdown();
+
+    if (rc < 0) {
+        fprintf(stderr, "xenus run: %s\n", xenus_runner_last_error());
+        return 126;
+    }
+    if (flags & XENUS_RUN_DETACH) {
+        printf("%d\n", rc);
+        return 0;
+    }
+    return rc;
+}
+
 static void usage(int code)
 {
     printf("XENUS %s - Solo Coding Desktop Environment\n", XENUS_VERSION);
-    printf("usage: xenus [-c config] [-v] [-h]\n\n");
-    printf("  -c FILE   read configuration from FILE\n"
+    printf("usage: xenus [-c config] [-v] [-h]\n"
+           "       xenus run [options] <application> [arguments...]\n\n"
+           "  -c FILE   read configuration from FILE\n"
            "            (default: ~/.config/xenus/config)\n"
            "  -v        print version and exit\n"
-           "  -h        show this help\n\n");
+           "  -h        show this help\n\n"
+           "  xenus run --help  universal application runner (GUI + CLI)\n\n");
     printf("bindings:\n"
            "  Alt+F4        close window          Alt+Tab      switch windows\n"
            "  Alt+F2        run a command         Alt+Space    application menu\n"
@@ -734,6 +815,9 @@ int main(int argc, char **argv)
     int bios_safe = 0;
     int bios_diagnostic = 0;
     int bios_delay = 0;
+
+    if (argc > 1 && strcmp(argv[1], "run") == 0)
+        return runner_cli(argc - 2, argv + 2);
 
     memset(&sc, 0, sizeof(sc));
     sc.lock_fd = -1;
