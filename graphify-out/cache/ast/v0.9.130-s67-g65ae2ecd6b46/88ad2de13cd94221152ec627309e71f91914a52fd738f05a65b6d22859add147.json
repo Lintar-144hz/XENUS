@@ -1,1 +1,0 @@
-{"nodes": [{"id": "pkg_xenus_desktop", "label": "xenus-desktop", "file_type": "code", "type": "package", "ecosystem": "cargo", "source_file": "rust/desktop/Cargo.toml", "source_location": "L1", "version": "0.1.0"}], "edges": []}

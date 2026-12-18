@@ -81,3 +81,10 @@ __pycache__/
 
 # Local authentication audit backup
 /.backup/auth-audit/
+
+# Generated Graphify cache
+/graphify-out/cache/
+
+# Rust build artifacts
+/rust/rlib/target/
+/rust/rlib/capi/target/
