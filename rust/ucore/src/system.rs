@@ -259,6 +259,16 @@ fn read_meminfo(m: &mut MemInfo) {
     });
 }
 
+/// Current `MemAvailable` in kB, parsed allocation-free from `/proc/meminfo`.
+///
+/// Returns 0 when the kernel does not expose the field; callers must treat 0
+/// as "unknown" and stay conservative.
+pub fn mem_available_kb() -> u64 {
+    let mut m = ZERO_MEM;
+    read_meminfo(&mut m);
+    m.available_kb
+}
+
 fn count_proc_entries() -> u64 {
     let mut n = 0u64;
     let mut dir = match DirIter::open("/proc") {

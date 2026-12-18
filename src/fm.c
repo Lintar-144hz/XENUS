@@ -12,13 +12,18 @@
 #include "cache.h"
 #include "settings_prefs.h"
 
+#include <xenus/fm_ops.h>
+#include <xenus/wallpaper.h>
+
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,6 +53,13 @@
 #define ACT_DELETE   2
 #define ACT_PROPS    3
 #define ACT_WALL     4
+#define ACT_COPY     5
+#define ACT_CUT      6
+#define ACT_PASTE    7
+#define ACT_NEWDIR   8
+#define ACT_REFRESH2 9
+
+#define FM_CLIP_MAX 32
 
 /* fixed accent colours for the file-type icons (RRGGBB) */
 #define C_FOLDER  0xe3b04bUL
@@ -81,6 +93,17 @@ static int sel, scroll, hover;
 static int mode, edit_what;
 static char ibuf[FM_NAME_MAX];
 
+/* multi-selection: the marked bitmap indexes ents[]; sel is the cursor. */
+static unsigned char *marked;
+static int marked_cap;
+static int sel_anchor = -1;
+static char fm_msg[160];
+
+/* internal file clipboard (no X selection, no daemon) */
+static char clip_paths[FM_CLIP_MAX][FM_PATH_MAX];
+static int clip_n;
+static int clip_cut;
+
 static int n_btn;
 static int btn_x[FM_MAX_BTNS], btn_w[FM_MAX_BTNS];
 static int tool_path_x, tool_path_w;
@@ -95,8 +118,9 @@ static char sbuf[96];
 static int *vis_idx;
 static int n_vis, vis_cap;
 
-static const char *const ctx_names[5] = {
-    "Open", "Rename...", "Delete...", "Properties", "Set as wallpaper"
+static const char *const ctx_names[] = {
+    "Open", "Rename...", "Delete...", "Properties", "Set as wallpaper",
+    "Copy", "Cut", "Paste", "New Folder", "Refresh"
 };
 static int ctx_n, ctx_ids[8], ctx_idx;
 static int ctx_x, ctx_y, ctx_w, ctx_h, ctx_target, ctx_row;
@@ -126,6 +150,9 @@ static void fm_cache_release(void)
     free(vis_idx);
     vis_idx = NULL;
     n_vis = vis_cap = 0;
+    free(marked);
+    marked = NULL;
+    marked_cap = 0;
     sel = scroll = hover = -1;
     xenus_cache_set("file-manager", 0, 1);
 }
@@ -182,6 +209,80 @@ static void fm_join(char *out, size_t size, const char *dir, const char *name)
         snprintf(out, size, "%s%s", dir, name);
     else
         snprintf(out, size, "%s/%s", dir, name);
+}
+
+/* ------------------------------------------------------ multi-selection -- */
+
+static int fm_mark_count(void)
+{
+    int i, n = 0;
+
+    if (!marked)
+        return 0;
+    for (i = 0; i < n_ents; i++)
+        if (marked[i] && strcmp(ents[i].name, "..") != 0)
+            n++;
+    return n;
+}
+
+static void fm_marks_clear(void)
+{
+    if (marked && marked_cap > 0)
+        memset(marked, 0, (size_t)marked_cap);
+    sel_anchor = -1;
+}
+
+static void fm_mark_toggle(int idx)
+{
+    if (!marked || idx < 0 || idx >= n_ents)
+        return;
+    if (strcmp(ents[idx].name, "..") == 0)
+        return;
+    marked[idx] = marked[idx] ? 0 : 1;
+    sel_anchor = idx;
+}
+
+static void fm_mark_range(int idx)
+{
+    int a, b, i;
+
+    if (!marked || idx < 0 || idx >= n_ents)
+        return;
+    if (sel_anchor < 0 || sel_anchor >= n_ents)
+        sel_anchor = idx;
+    a = sel_anchor;
+    b = idx;
+    if (a > b) {
+        int t = a;
+        a = b;
+        b = t;
+    }
+    for (i = a; i <= b; i++)
+        if (strcmp(ents[i].name, "..") != 0)
+            marked[i] = 1;
+}
+
+/* Collect selected entry indices.  When nothing is marked the cursor is the
+ * selection, so single-item operations keep working unchanged. */
+static int fm_collect(int *out, int max)
+{
+    int i, n = 0;
+
+    if (!out || max <= 0)
+        return 0;
+    for (i = 0; i < n_ents && n < max; i++) {
+        if (marked && marked[i] && strcmp(ents[i].name, "..") != 0)
+            out[n++] = i;
+    }
+    if (n == 0 && sel >= 0 && sel < n_ents &&
+        strcmp(ents[sel].name, "..") != 0)
+        out[n++] = sel;
+    return n;
+}
+
+static void fm_note(const char *msg)
+{
+    snprintf(fm_msg, sizeof(fm_msg), "%s", msg ? msg : "");
 }
 
 static const char *kind_label(const FmEntry *e)
@@ -247,7 +348,7 @@ static const char *const fav_names[FM_FAV] = {
 };
 
 static const char *const loc_names[1] = {
-    "Computer"
+    "Devices"
 };
 
 /* 0..6 resolve to $HOME[/<name>], FM_FAV ("Computer") resolves to "/" */
@@ -475,6 +576,15 @@ static void fm_reload(void)
         sel = n_ents - 1;
     if (sel < 0)
         sel = 0;
+    if (ents_cap > marked_cap) {
+        unsigned char *p = realloc(marked, (size_t)ents_cap);
+
+        if (p) {
+            marked = p;
+            marked_cap = ents_cap;
+        }
+    }
+    fm_marks_clear();
     if (scroll > n_ents)
         scroll = 0;
     fm_refilter();
@@ -953,7 +1063,9 @@ static void fm_draw(void)
         e = &ents[vis_idx[v]];
         selrow = (vis_idx[v] == sel);
 
-        if (selrow)
+        if (marked && marked[vis_idx[v]])
+            cell_bg = ui_mix(ui_accent(), (unsigned long)list_bg, 46);
+        else if (selrow)
             cell_bg = ui_mix(ui_accent(), (unsigned long)list_bg, 62);
         else if (vis_idx[v] == hover)
             cell_bg = ui_mix((unsigned long)list_bg, 0xffffffUL, 9);
@@ -962,6 +1074,12 @@ static void fm_draw(void)
         if (cell_bg)
             ui_round_fill(fm_win, cx + 3, cy + 2, FM_CELL_W - 6,
                           FM_CELL_H - 4, 8, cell_bg);
+        if (marked && marked[vis_idx[v]]) {
+            ui_round_fill(fm_win, cx + FM_CELL_W - 20, cy + 7, 13, 13, 6,
+                          ui_accent());
+            draw_text(fm_win, cx + FM_CELL_W - 17, cy + 17,
+                      0xffffffUL, "/");
+        }
 
         ix = cx + (FM_CELL_W - 42) / 2;
         iy = cy + 9;
@@ -1000,15 +1118,27 @@ static void fm_draw(void)
                            sbl - sc.font_ascent, 2,
                            (unsigned)(sc.font_ascent + sc.font_descent));
         } else if (mode == FM_MODE_CONFIRM) {
-            snprintf(buf, sizeof(buf), "Delete '%s'?  Press Y to confirm, Esc to cancel",
-                     sel >= 0 && sel < n_ents ? ents[sel].name : "");
+            int n = fm_mark_count();
+
+            if (n > 1)
+                snprintf(buf, sizeof(buf),
+                         "Delete %d selected items?  Press Y to confirm, Esc to cancel",
+                         n);
+            else
+                snprintf(buf, sizeof(buf),
+                         "Delete '%s'?  Press Y to confirm, Esc to cancel",
+                         sel >= 0 && sel < n_ents ? ents[sel].name : "");
             draw_text_clip(fm_win, FM_PAD, fw - FM_PAD, sbl,
                            cfg.col_close_hover, buf);
         } else {
             char sz[32];
             unsigned long sfg = cfg.col_menu_fg;
+            int marked_n = fm_mark_count();
 
-            if (cwd_unreadable) {
+            if (marked_n > 0) {
+                snprintf(buf, sizeof(buf), "%d selected   |   %d items",
+                         marked_n, n_ents);
+            } else if (cwd_unreadable) {
                 snprintf(buf, sizeof(buf),
                          "Cannot read this folder (permission denied?)");
                 sfg = cfg.col_close_hover;
@@ -1120,54 +1250,163 @@ static void fm_set_wallpaper(void)
                     "Could not save wallpaper preference.");
         return;
     }
+    if (wallpaper_set(full) != 0) {
+        msgbox_show("Wallpaper not applied", wallpaper_last_error());
+        return;
+    }
     shell_refresh_theme();
 }
 
-static int fm_rm_rf(const char *path)
+static void fm_clipboard_set(int cut)
 {
-    DIR *d = opendir(path);
-    struct dirent *de;
+    int idx[FM_CLIP_MAX];
+    int n, i;
 
-    if (!d)
-        return unlink(path);
-    while ((de = readdir(d)) != NULL) {
-        char full[FM_PATH_MAX];
-        struct stat st;
+    n = fm_collect(idx, FM_CLIP_MAX);
+    clip_n = 0;
+    for (i = 0; i < n; i++) {
+        fm_join(clip_paths[clip_n], FM_PATH_MAX, cwd, ents[idx[i]].name);
+        clip_n++;
+    }
+    clip_cut = cut;
+    if (clip_n)
+        fm_note(cut ? "Cut to clipboard" : "Copied to clipboard");
+}
 
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+static void fm_paste(void)
+{
+    char err[FM_PATH_MAX + 128] = "";
+    int ok = 0, failed = 0, i;
+
+    if (clip_n == 0) {
+        fm_note("Clipboard is empty");
+        fm_draw();
+        return;
+    }
+    for (i = 0; i < clip_n; i++) {
+        const char *base = strrchr(clip_paths[i], '/');
+        char dst[FM_PATH_MAX];
+
+        base = base ? base + 1 : clip_paths[i];
+        fm_join(dst, sizeof(dst), cwd, base);
+        if (access(dst, F_OK) == 0) {
+            if (!failed)
+                snprintf(err, sizeof(err), "%s: destination already exists",
+                         dst);
+            failed++;
             continue;
-        fm_join(full, sizeof(full), path, de->d_name);
-        if (lstat(full, &st) != 0)
-            continue;
-        if (S_ISDIR(st.st_mode)) {
-            if (fm_rm_rf(full) != 0) {
-                closedir(d);
-                return -1;
-            }
-        } else if (unlink(full) != 0) {
-            closedir(d);
-            return -1;
+        }
+        if (clip_cut) {
+            if (xenus_fm_move(clip_paths[i], dst, err, sizeof(err)) != 0)
+                failed++;
+            else
+                ok++;
+        } else {
+            if (xenus_fm_copy(clip_paths[i], dst, err, sizeof(err)) != 0)
+                failed++;
+            else
+                ok++;
         }
     }
-    closedir(d);
-    return rmdir(path);
+    if (clip_cut && failed == 0)
+        clip_n = 0;
+    fm_reload();
+    fm_select_ent(sel);
+    if (failed) {
+        char msg[FM_PATH_MAX + 256];
+
+        snprintf(msg, sizeof(msg), "%d completed, %d failed.\n\n%s", ok,
+                 failed, err);
+        msgbox_show(clip_cut ? "Move incomplete" : "Copy incomplete", msg);
+    } else {
+        char msg[96];
+
+        snprintf(msg, sizeof(msg), "%d item%s %s", ok, ok == 1 ? "" : "s",
+                 clip_cut ? "moved" : "copied");
+        fm_note(msg);
+    }
+    fm_draw();
+}
+
+static void fm_devices_show(void)
+{
+    FILE *f = fopen("/proc/mounts", "r");
+    char text[1800];
+    size_t used = 0;
+    int shown = 0;
+    char dev[256], mnt[512], type[64];
+
+    if (!f) {
+        msgbox_show("Devices unavailable",
+                    "The kernel mount table cannot be read.");
+        return;
+    }
+    text[0] = '\0';
+    while (shown < 12 && fscanf(f, "%255s %511s %63s %*[^\n]\n", dev, mnt,
+                                type) == 3) {
+        struct statvfs vfs;
+        unsigned long long free_mb = 0;
+        int skip = 0;
+
+        if (strcmp(type, "proc") == 0 || strcmp(type, "sysfs") == 0 ||
+            strcmp(type, "devtmpfs") == 0 || strcmp(type, "cgroup") == 0 ||
+            strcmp(type, "cgroup2") == 0 || strcmp(type, "securityfs") == 0 ||
+            strcmp(type, "debugfs") == 0 || strcmp(type, "tracefs") == 0 ||
+            strcmp(type, "pstore") == 0 || strcmp(type, "bpf") == 0 ||
+            strcmp(type, "configfs") == 0 || strcmp(type, "fusectl") == 0 ||
+            strcmp(type, "mqueue") == 0 || strcmp(type, "hugetlbfs") == 0)
+            skip = 1;
+        if (skip)
+            continue;
+        if (statvfs(mnt, &vfs) == 0)
+            free_mb = (unsigned long long)vfs.f_bavail * vfs.f_frsize /
+                      (1024ULL * 1024ULL);
+        used += (size_t)snprintf(text + used, sizeof(text) - used,
+                                 "%s\n   %s   %llu MB free\n",
+                                 mnt, type, free_mb);
+        shown++;
+        if (used >= sizeof(text) - 120)
+            break;
+    }
+    fclose(f);
+    if (shown == 0)
+        msgbox_show("Devices", "No mounted filesystems were reported.");
+    else
+        msgbox_show("Detected devices (read-only view)", text);
 }
 
 static void fm_delete_sel(void)
 {
-    char full[FM_PATH_MAX];
+    int idx[FM_CLIP_MAX];
+    int n, i, ok = 0, failed = 0;
+    char first[FM_PATH_MAX + 128] = "";
 
-    if (sel < 0 || sel >= n_ents)
-        return;
-    if (strcmp(ents[sel].name, "..") == 0)
-        return;
-    fm_join(full, sizeof(full), cwd, ents[sel].name);
-    if (fm_rm_rf(full) != 0) {
-        char msg[1400];
+    n = fm_collect(idx, FM_CLIP_MAX);
+    for (i = 0; i < n; i++) {
+        char full[FM_PATH_MAX];
 
-        snprintf(msg, sizeof(msg), "Could not delete:\n%s\n%s", full,
-                 strerror(errno));
-        msgbox_show("Delete failed", msg);
+        fm_join(full, sizeof(full), cwd, ents[idx[i]].name);
+        if (xenus_fm_delete(full) != 0) {
+            if (!failed)
+                snprintf(first, sizeof(first), "%s: %s", full,
+                         strerror(errno));
+            failed++;
+        } else {
+            ok++;
+        }
+    }
+    if (failed) {
+        char msg[FM_PATH_MAX + 256];
+
+        snprintf(msg, sizeof(msg), "%d deleted, %d failed.\n\n%s", ok, failed,
+                 first);
+        msgbox_show("Delete incomplete", msg);
+    } else {
+        char msg[64];
+
+        snprintf(msg, sizeof(msg), "%d item%s deleted", ok,
+                 ok == 1 ? "" : "s");
+        fm_note(msg);
     }
     fm_reload();
     fm_select_ent(sel);
@@ -1258,10 +1497,10 @@ static void fm_edit_commit(void)
 
 static void fm_ctx_show(int vrow, int x, int y)
 {
-    static const int dir_acts[] = { ACT_OPEN, ACT_RENAME, ACT_DELETE,
-                                    ACT_PROPS, -1 };
-    static const int file_acts[] = { ACT_OPEN, ACT_RENAME, ACT_DELETE,
-                                     ACT_PROPS, ACT_WALL, -1 };
+    static const int dir_acts[] = { ACT_OPEN, ACT_RENAME, ACT_COPY, ACT_CUT,
+                                    ACT_DELETE, ACT_PROPS, -1 };
+    static const int file_acts[] = { ACT_OPEN, ACT_RENAME, ACT_COPY, ACT_CUT,
+                                     ACT_DELETE, ACT_PROPS, ACT_WALL, -1 };
     static const int root_acts[] = { ACT_OPEN, ACT_PROPS, -1 };
     const int *acts;
     int i, ih = sc.font_height + 8;
@@ -1279,13 +1518,15 @@ static void fm_ctx_show(int vrow, int x, int y)
     else if (ents[row].kind == F_KIND_IMAGE)
         acts = file_acts;
     else {
-        static int no_wall[5];
+        static int no_wall[7];
 
         no_wall[0] = ACT_OPEN;
         no_wall[1] = ACT_RENAME;
-        no_wall[2] = ACT_DELETE;
-        no_wall[3] = ACT_PROPS;
-        no_wall[4] = -1;
+        no_wall[2] = ACT_COPY;
+        no_wall[3] = ACT_CUT;
+        no_wall[4] = ACT_DELETE;
+        no_wall[5] = ACT_PROPS;
+        no_wall[6] = -1;
         acts = no_wall;
     }
     ctx_n = 0;
@@ -1311,6 +1552,33 @@ static void fm_ctx_show(int vrow, int x, int y)
     fm_draw();
 }
 
+static void fm_ctx_show_bg(int x, int y)
+{
+    static const int acts[] = { ACT_PASTE, ACT_NEWDIR, ACT_REFRESH2, -1 };
+    int i, ih = sc.font_height + 8;
+
+    ctx_n = 0;
+    for (i = 0; acts[i] >= 0 && ctx_n < 8; i++)
+        ctx_ids[ctx_n++] = acts[i];
+    ctx_target = -1;
+    ctx_row = -1;
+    ctx_idx = 0;
+    ctx_w = 190;
+    ctx_h = ctx_n * ih + 6;
+    ctx_x = x;
+    ctx_y = y;
+    if (ctx_x + ctx_w > fw - 2)
+        ctx_x = fw - ctx_w - 2;
+    if (ctx_y + ctx_h > list_y1 - 2)
+        ctx_y = list_y1 - ctx_h - 2;
+    if (ctx_x < list_x0 + 2)
+        ctx_x = list_x0 + 2;
+    if (ctx_y < list_y0 + 2)
+        ctx_y = list_y0 + 2;
+    mode = FM_MODE_CTX;
+    fm_draw();
+}
+
 static void fm_ctx_activate(void)
 {
     int act;
@@ -1318,9 +1586,10 @@ static void fm_ctx_activate(void)
     if (ctx_idx < 0 || ctx_idx >= ctx_n)
         return;
     act = ctx_ids[ctx_idx];
-    sel = ctx_target;
+    if (ctx_target >= 0)
+        sel = ctx_target;
     mode = FM_MODE_NORMAL;
-    if (act == ACT_OPEN) {
+    if (act == ACT_OPEN && sel >= 0) {
         fm_open_idx(sel);
         fm_draw();
     } else if (act == ACT_RENAME && sel >= 0 && sel < n_ents &&
@@ -1338,6 +1607,23 @@ static void fm_ctx_activate(void)
     } else if (act == ACT_WALL) {
         fm_draw();
         fm_set_wallpaper();
+    } else if (act == ACT_COPY) {
+        fm_clipboard_set(0);
+        fm_draw();
+    } else if (act == ACT_CUT) {
+        fm_clipboard_set(1);
+        fm_draw();
+    } else if (act == ACT_PASTE) {
+        fm_paste();
+    } else if (act == ACT_NEWDIR) {
+        ibuf[0] = '\0';
+        edit_what = 1;
+        mode = FM_MODE_EDIT;
+        fm_draw();
+    } else if (act == ACT_REFRESH2) {
+        fm_reload();
+        fm_select_ent(sel);
+        fm_draw();
     } else {
         fm_draw();
     }
@@ -1721,6 +2007,10 @@ int fm_button(XButtonEvent *ev)
         if (ev->button == Button1 && p >= 0) {
             char dest[FM_PATH_MAX];
 
+            if (p >= FM_FAV) {
+                fm_devices_show();
+                return 1;
+            }
             place_path(p, dest, sizeof(dest));
             if (!fm_cd(dest)) {
                 char msg[FM_PATH_MAX + 64];
@@ -1739,8 +2029,11 @@ int fm_button(XButtonEvent *ev)
         int vrow = fm_grid_index_at(ev->x, ev->y);
         int eidx;
 
-        if (vrow < 0)
+        if (vrow < 0) {
+            if (ev->button == Button3)
+                fm_ctx_show_bg(ev->x + 4, ev->y + 4);
             return 1;
+        }
         eidx = vis_idx[vrow];
         if (ev->button == Button3) {
             fm_ctx_show(vrow, ev->x + 4, ev->y + 4);
@@ -1754,6 +2047,7 @@ int fm_button(XButtonEvent *ev)
             if (vrow == last_click_i &&
                 (t - last_click_t) < 500) {   /* double click */
                 last_click_i = -1;
+                fm_marks_clear();
                 fm_select(vrow);
                 fm_open_idx(eidx);
                 fm_draw();
@@ -1762,7 +2056,17 @@ int fm_button(XButtonEvent *ev)
             last_click_t = t;
             last_click_i = vrow;
         }
-        fm_select(vrow);
+        if (ev->state & ControlMask) {
+            fm_select(vrow);
+            fm_mark_toggle(eidx);
+        } else if (ev->state & ShiftMask) {
+            fm_select(vrow);
+            fm_mark_range(eidx);
+        } else {
+            fm_marks_clear();
+            fm_select(vrow);
+            sel_anchor = eidx;
+        }
         fm_draw();
         focus_track(fm_win);
         return 1;
@@ -2020,8 +2324,42 @@ void fm_key(XKeyEvent *ev)
         }
         break;
     case XK_Delete:
-        if (sel >= 0 && sel < n_ents && strcmp(ents[sel].name, "..") != 0) {
+        if (sel >= 0 && sel < n_ents &&
+            strcmp(ents[sel].name, "..") != 0) {
             mode = FM_MODE_CONFIRM;
+            fm_draw();
+        }
+        break;
+    case XK_a:
+        if (mod == ControlMask) {
+            int i;
+
+            for (i = 0; i < n_ents; i++)
+                if (strcmp(ents[i].name, "..") != 0)
+                    marked[i] = 1;
+            sel_anchor = 0;
+            fm_draw();
+        }
+        break;
+    case XK_c:
+        if (mod == ControlMask) {
+            fm_clipboard_set(0);
+            fm_draw();
+        }
+        break;
+    case XK_x:
+        if (mod == ControlMask) {
+            fm_clipboard_set(1);
+            fm_draw();
+        }
+        break;
+    case XK_v:
+        if (mod == ControlMask)
+            fm_paste();
+        break;
+    case XK_space:
+        if (mod == ControlMask && sel >= 0) {
+            fm_mark_toggle(sel);
             fm_draw();
         }
         break;

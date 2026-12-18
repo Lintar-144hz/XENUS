@@ -10,6 +10,7 @@
  * file, fsync and rename so a crash cannot leave a truncated config behind.
  */
 #include <xenus/config_manager.h>
+#include <xenus/event.h>
 #include <xenus/safe.h>
 
 #include <ctype.h>
@@ -25,6 +26,17 @@
 #include <unistd.h>
 
 /* ------------------------------------------------------------- helpers -- */
+
+static void post_change(const char *key, const char *value)
+{
+    xenus_event_t ev;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.type = XENUS_EVENT_CONFIG_CHANGED;
+    snprintf(ev.text, sizeof(ev.text), "%s=%s", key ? key : "",
+             value ? value : "");
+    xenus_event_post(&ev);
+}
 
 static void set_error(xenus_config_manager_t *m, const char *fmt, ...)
 {
@@ -355,6 +367,139 @@ int xenus_cfg_define_all(xenus_config_manager_t *m,
     return XENUS_OK;
 }
 
+/* ---------------------------------------------------------- channels -- */
+
+static int channel_key(char *out, size_t out_size, const char *channel,
+                       const char *key)
+{
+    int n;
+
+    if (!out || out_size == 0 || !valid_key(channel) || !valid_key(key))
+        return 0;
+    n = snprintf(out, out_size, "%s.%s", channel, key);
+    return n > 0 && (size_t)n < out_size && (size_t)n < XENUS_CFG_KEY_LEN;
+}
+
+int xenus_cfg_define_channel(xenus_config_manager_t *m, const char *channel,
+                             const xenus_cfg_spec_t *specs, size_t count)
+{
+    size_t i, saved;
+
+    if (!m || !valid_key(channel) || (!specs && count)) {
+        set_error(m, "define_channel: missing manager, channel or specs");
+        return XENUS_ERR_ARG;
+    }
+    if (strlen(channel) >= XENUS_CFG_CHANNEL_LEN ||
+        xenus_cfg_key_is_secret(channel)) {
+        set_error(m, "define_channel: invalid channel '%s'", channel);
+        return XENUS_ERR_ARG;
+    }
+    saved = m->count;
+    for (i = 0; i < count; i++) {
+        xenus_cfg_spec_t prefixed = specs[i];
+        char key[XENUS_CFG_KEY_LEN];
+
+        if (!channel_key(key, sizeof(key), channel, specs[i].key)) {
+            set_error(m, "define_channel: invalid key '%s'",
+                      specs[i].key ? specs[i].key : "(null)");
+            memset(&m->entries[saved], 0,
+                   sizeof(m->entries[0]) * (m->count - saved));
+            m->count = saved;
+            return XENUS_ERR_ARG;
+        }
+        prefixed.key = key;
+        if (xenus_cfg_define(m, &prefixed) != XENUS_OK) {
+            memset(&m->entries[saved], 0,
+                   sizeof(m->entries[0]) * (m->count - saved));
+            m->count = saved;
+            return XENUS_ERR_ARG;
+        }
+    }
+    return XENUS_OK;
+}
+
+const char *xenus_cfg_channel_get(const xenus_config_manager_t *m,
+                                  const char *channel, const char *key)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return NULL;
+    return xenus_cfg_get(m, full);
+}
+
+int xenus_cfg_channel_get_string(const xenus_config_manager_t *m,
+                                 const char *channel, const char *key,
+                                 char *out, size_t out_size)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return XENUS_ERR_ARG;
+    return xenus_cfg_get_string(m, full, out, out_size);
+}
+
+int xenus_cfg_channel_get_int(const xenus_config_manager_t *m,
+                              const char *channel, const char *key, int *out)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return XENUS_ERR_ARG;
+    return xenus_cfg_get_int(m, full, out);
+}
+
+int xenus_cfg_channel_get_bool(const xenus_config_manager_t *m,
+                               const char *channel, const char *key, int *out)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return XENUS_ERR_ARG;
+    return xenus_cfg_get_bool(m, full, out);
+}
+
+int xenus_cfg_channel_set_string(xenus_config_manager_t *m,
+                                 const char *channel, const char *key,
+                                 const char *value)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return XENUS_ERR_ARG;
+    return xenus_cfg_set_string(m, full, value);
+}
+
+int xenus_cfg_channel_set_int(xenus_config_manager_t *m, const char *channel,
+                              const char *key, int value)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return XENUS_ERR_ARG;
+    return xenus_cfg_set_int(m, full, value);
+}
+
+int xenus_cfg_channel_set_bool(xenus_config_manager_t *m, const char *channel,
+                               const char *key, int value)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return XENUS_ERR_ARG;
+    return xenus_cfg_set_bool(m, full, value);
+}
+
+int xenus_cfg_channel_reset_user(xenus_config_manager_t *m,
+                                 const char *channel, const char *key)
+{
+    char full[XENUS_CFG_KEY_LEN];
+
+    if (!channel_key(full, sizeof(full), channel, key))
+        return XENUS_ERR_ARG;
+    return xenus_cfg_reset_user(m, full);
+}
+
 int xenus_cfg_set_paths(xenus_config_manager_t *m, const char *system_path,
                         const char *user_path)
 {
@@ -597,7 +742,9 @@ static int store_user(xenus_config_manager_t *m, xenus_cfg_entry_t *e,
                       const char *value)
 {
     char normalised[XENUS_CFG_VALUE_LEN] = {0};
+    char before[XENUS_CFG_VALUE_LEN];
 
+    snprintf(before, sizeof(before), "%s", effective(e));
     if (!normalise(e, value, normalised, sizeof(normalised))) {
         set_error(m, "set: invalid %s value for '%s'",
                   xenus_cfg_type_name(e->type), e->key);
@@ -605,6 +752,8 @@ static int store_user(xenus_config_manager_t *m, xenus_cfg_entry_t *e,
     }
     memcpy(e->user_value, normalised, sizeof(e->user_value));
     e->has_user = 1;
+    if (m->notify_changes && strcmp(before, effective(e)) != 0)
+        post_change(e->key, effective(e));
     return XENUS_OK;
 }
 
@@ -659,14 +808,24 @@ int xenus_cfg_set_bool(xenus_config_manager_t *m, const char *key, int value)
 int xenus_cfg_reset_user(xenus_config_manager_t *m, const char *key)
 {
     xenus_cfg_entry_t *e = find_entry(m, key);
+    char before[XENUS_CFG_VALUE_LEN];
 
     if (!e) {
         set_error(m, "reset: unknown key '%s'", key ? key : "(null)");
         return XENUS_ERR_NOT_FOUND;
     }
+    snprintf(before, sizeof(before), "%s", effective(e));
     memset(e->user_value, 0, sizeof(e->user_value));
     e->has_user = 0;
+    if (m->notify_changes && strcmp(before, effective(e)) != 0)
+        post_change(e->key, effective(e));
     return XENUS_OK;
+}
+
+void xenus_cfg_set_notify(xenus_config_manager_t *m, int enabled)
+{
+    if (m)
+        m->notify_changes = enabled ? 1 : 0;
 }
 
 int xenus_cfg_validate(const xenus_config_manager_t *m)
@@ -1008,3 +1167,4 @@ out_cleanup:
     }
     return XENUS_OK;
 }
+

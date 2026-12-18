@@ -1,0 +1,27 @@
+#!/bin/sh
+# XENUS X session entry.
+#
+# Started by a display manager, startx or a session wrapper.  It never
+# launches a daemon: it simply execs the desktop inside the current
+# display and returns its exit status.
+set -eu
+
+: "${XENUS_BIN:=xenus}"
+
+if [ -z "${DISPLAY:-}" ]; then
+    echo "xenus-session: DISPLAY is not set; start inside an X session" >&2
+    exit 1
+fi
+
+if ! command -v "$XENUS_BIN" >/dev/null 2>&1; then
+    echo "xenus-session: cannot find $XENUS_BIN in PATH" >&2
+    exit 127
+fi
+
+XDG_CURRENT_DESKTOP=XENUS
+export XDG_CURRENT_DESKTOP
+
+if [ -n "${XENUS_CONFIG:-}" ]; then
+    exec "$XENUS_BIN" -c "$XENUS_CONFIG"
+fi
+exec "$XENUS_BIN"

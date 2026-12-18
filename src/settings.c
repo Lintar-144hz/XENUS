@@ -13,7 +13,16 @@
  */
 #include "xenus.h"
 #include "settings_prefs.h"
+#include <xenus/session.h>
 
+#include <xenus/config_channels.h>
+#include <xenus/panel_modules.h>
+#include <xenus/security.h>
+#include <xenus/status.h>
+#include <xenus/ucore.h>
+#include <xenus/wallpaper.h>
+
+#include <X11/XKBlib.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +56,27 @@ enum {
     ST_ID_CLOCK,
     ST_ID_TRAY,
     ST_ID_ANIM,
-    ST_ID_DESKTOP_APPS
+    ST_ID_DESKTOP_APPS,
+    ST_ID_INPUT_DELAY_MINUS = 240,
+    ST_ID_INPUT_DELAY_PLUS,
+    ST_ID_INPUT_RATE_MINUS,
+    ST_ID_INPUT_RATE_PLUS,
+    ST_ID_INPUT_APPLY,
+    ST_ID_SOUND_MINUS,
+    ST_ID_SOUND_PLUS,
+    ST_ID_SOUND_MUTE,
+    ST_ID_APPS_REFRESH,
+    ST_ID_SESSION_RESTART,
+    ST_ID_SESSION_SHUTDOWN,
+    ST_ID_SEC_CONFIRM,
+    ST_ID_SEC_RESTORE,
+    ST_ID_SEC_AUTOSTART,
+    ST_ID_OPEN_SECURITY,
+    ST_ID_OPEN_SYSTEM,
+    ST_ID_DISPLAY_MODE_BASE = 270,
+    ST_ID_NET_REFRESH = 280,
+    ST_ID_SOUND_DETECT = 281,
+    ST_ID_GOV_BASE = 290
 };
 
 enum {
@@ -58,6 +87,7 @@ enum {
     ST_PAGE_SOUND,
     ST_PAGE_APPLICATIONS,
     ST_PAGE_SYSTEM,
+    ST_PAGE_POWERNET,
     ST_PAGE_SECURITY,
     ST_PAGE_ANDROID,
     ST_PAGE_ABOUT,
@@ -92,6 +122,7 @@ static const char *const st_page_names[ST_PAGE_COUNT] = {
     "Sound",
     "Applications",
     "System",
+    "Power & Network",
     "Security",
     "Android Integration",
     "About"
@@ -105,6 +136,7 @@ static const char *const st_page_blurbs[ST_PAGE_COUNT] = {
     "Volume and audio device controls will live here.",
     "Installed applications and startup entries will live here.",
     "System information and UCore status will live here.",
+    "Live network interfaces, battery and CPU power state.",
     "Authentication and security controls will live here.",
     "Android storage and integration controls will live here.",
     "Version and project information will live here."
@@ -629,6 +661,455 @@ static void st_desktop(int x, int y, int w)
                   cfg.desktop_apps);
 }
 
+static void st_kv(int x, int y, const char *label, const char *value)
+{
+    st_small(x, y, label, st_muted());
+    st_text(x + 170, y, value ? value : "unavailable", cfg.col_panel_fg);
+}
+
+static int st_input_cached;
+static int st_input_cache_ok;
+static int st_input_cache_delay;
+static int st_input_cache_rate;
+static char st_input_cache_layout[64];
+
+static int st_input_query(int *delay, int *rate, char *layout,
+                          size_t layout_size)
+{
+    XkbDescPtr xkb;
+    int ok = 0;
+
+    if (st_input_cached) {
+        *delay = st_input_cache_delay;
+        *rate = st_input_cache_rate;
+        snprintf(layout, layout_size, "%s", st_input_cache_layout);
+        return st_input_cache_ok;
+    }
+    *delay = 250;
+    *rate = 25;
+    layout[0] = '\0';
+    xkb = XkbGetMap(sc.dpy, 0, XkbUseCoreKbd);
+    if (!xkb)
+        return 0;
+    if (XkbGetControls(sc.dpy, XkbRepeatKeysMask, xkb) == Success &&
+        xkb->ctrls) {
+        *delay = xkb->ctrls->repeat_delay;
+        *rate = xkb->ctrls->repeat_interval > 0
+                    ? 1000 / xkb->ctrls->repeat_interval
+                    : 25;
+        ok = 1;
+    }
+    if (XkbGetNames(sc.dpy, XkbSymbolsNameMask, xkb) == Success &&
+        xkb->names && xkb->names->symbols) {
+        char *name = XGetAtomName(sc.dpy, xkb->names->symbols);
+
+        if (name) {
+            snprintf(layout, layout_size, "%s", name);
+            XFree(name);
+        }
+    }
+    XkbFreeKeyboard(xkb, 0, True);
+    st_input_cache_ok = ok;
+    st_input_cache_delay = *delay;
+    st_input_cache_rate = *rate;
+    snprintf(st_input_cache_layout, sizeof(st_input_cache_layout), "%s",
+             layout);
+    st_input_cached = 1;
+    return ok;
+}
+
+static void st_input_apply(int delay, int rate)
+{
+    XkbDescPtr xkb = XkbGetMap(sc.dpy, 0, XkbUseCoreKbd);
+
+    if (!xkb)
+        return;
+    if (XkbGetControls(sc.dpy, XkbRepeatKeysMask, xkb) != Success ||
+        !xkb->ctrls) {
+        XkbFreeKeyboard(xkb, 0, True);
+        return;
+    }
+    xkb->ctrls->repeat_delay = delay;
+    xkb->ctrls->repeat_interval = rate > 0 ? 1000 / rate : 40;
+    if (XkbSetControls(sc.dpy, XkbRepeatKeysMask, xkb) == Success) {
+        st_input_cache_delay = delay;
+        st_input_cache_rate = rate;
+        xenus_channels_set_int(XENUS_CH_KEYBOARD, "repeat_delay", delay);
+        xenus_channels_set_int(XENUS_CH_KEYBOARD, "repeat_rate", rate);
+        xenus_channels_save();
+    }
+    XkbFreeKeyboard(xkb, 0, True);
+    XSync(sc.dpy, False);
+}
+
+static void st_display(int x, int y, int w)
+{
+    char value[128];
+    const char *modes[4] = { "Fill", "Fit", "Center", "Stretch" };
+    const char *keys[4] = { "fill", "fit", "center", "stretch" };
+    char mode[32] = "fill";
+    int i;
+
+    st_card(x, y, w, 150);
+    st_small(x + 20, y + 22, "DETECTED DISPLAY", st_muted());
+    snprintf(value, sizeof(value), "%d x %d", sc.sw, sc.sh);
+    st_kv(x + 20, y + 52, "Resolution", value);
+    st_kv(x + 20, y + 76, "X screen", DisplayString(sc.dpy));
+    if (xenus_channels_ready()) {
+        char primary[64] = "";
+
+        if (xenus_channels_get_string(XENUS_CH_DISPLAY, "primary", primary,
+                                      sizeof(primary)) == XENUS_OK && *primary)
+            st_kv(x + 20, y + 100, "Primary output", primary);
+        (void)xenus_channels_get_string(XENUS_CH_DISPLAY, "wallpaper_mode",
+                                        mode, sizeof(mode));
+    }
+    st_small(x + 20, y + 128,
+             "Resolution switching needs XRandR and is not linked in this build.",
+             ui_yellow());
+
+    y += 164;
+    st_card(x, y, w, 150);
+    st_small(x + 20, y + 22, "WALLPAPER SCALING", st_muted());
+    st_small(x + 20, y + 44,
+             "Applied by feh when the desktop wallpaper is set.", st_muted());
+    for (i = 0; i < 4; i++) {
+        int bw = (w - 56) / 4 - 6;
+
+        st_button(x + 20 + i * (bw + 6), y + 66, bw, 32, modes[i],
+                  ST_ID_DISPLAY_MODE_BASE + i, strcmp(mode, keys[i]) == 0, 1);
+    }
+    st_small(x + 20, y + 120,
+             apps_have("feh") ? "feh detected: preview and apply are available."
+                              : "feh not found: image scaling is unavailable.",
+             apps_have("feh") ? st_muted() : ui_yellow());
+}
+
+static void st_input(int x, int y, int w)
+{
+    int delay = 250, rate = 25;
+    char layout[64];
+    int live = st_input_query(&delay, &rate, layout, sizeof(layout));
+    char value[64];
+
+    st_card(x, y, w, 210);
+    st_small(x + 20, y + 22, "KEYBOARD", st_muted());
+    snprintf(value, sizeof(value), "%s", layout[0] ? layout : "unavailable");
+    st_kv(x + 20, y + 50, "XKB layout", value);
+    if (xenus_channels_ready()) {
+        char configured[32] = "";
+
+        if (xenus_channels_get_string(XENUS_CH_KEYBOARD, "layout", configured,
+                                      sizeof(configured)) == XENUS_OK &&
+            *configured && strcmp(configured, layout) != 0) {
+            snprintf(value, sizeof(value), "%s (configured)", configured);
+            st_kv(x + 20, y + 72, "Configured layout", value);
+        }
+    }
+
+    snprintf(value, sizeof(value), "%d ms", delay);
+    st_kv(x + 20, y + 104, "Repeat delay", value);
+    st_button(x + w - 104, y + 90, 32, 24, "-", ST_ID_INPUT_DELAY_MINUS, 0,
+              delay > 100);
+    st_button(x + w - 64, y + 90, 32, 24, "+", ST_ID_INPUT_DELAY_PLUS, 0,
+              delay < 2000);
+
+    snprintf(value, sizeof(value), "%d /s", rate);
+    st_kv(x + 20, y + 140, "Repeat rate", value);
+    st_button(x + w - 104, y + 126, 32, 24, "-", ST_ID_INPUT_RATE_MINUS, 0,
+              rate > 1);
+    st_button(x + w - 64, y + 126, 32, 24, "+", ST_ID_INPUT_RATE_PLUS, 0,
+              rate < 100);
+
+    if (!live)
+        st_small(x + 20, y + 186,
+                 "XKB controls are unavailable on this display.", ui_yellow());
+    else
+        st_small(x + 20, y + 186,
+                 "Changes apply immediately and persist in xenus.keyboard.",
+                 st_muted());
+}
+
+static void st_sound(int x, int y, int w)
+{
+    xenus_core_hardware_t hw;
+    int ok = xenus_core_hardware(&hw, 0) == XENUS_CORE_OK;
+    char value[96];
+
+    st_card(x, y, w, 190);
+    st_small(x + 20, y + 22, "AUDIO", st_muted());
+    if (ok && hw.volume == XENUS_HW_UNKNOWN) {
+        st_text(x + 20, y + 58, "Audio state has not been probed yet.",
+                cfg.col_panel_fg);
+        st_small(x + 20, y + 84,
+                 "The host bridge can take a moment; probing is opt-in so "
+                 "Settings navigation stays instant.",
+                 st_muted());
+        st_button(x + 20, y + 116, 140, 32, "Detect audio",
+                  ST_ID_SOUND_DETECT, 0, 1);
+    } else if (!ok || hw.volume != XENUS_HW_AVAILABLE) {
+        st_text(x + 20, y + 58, "No controllable audio device detected.",
+                cfg.col_panel_fg);
+        st_small(x + 20, y + 84,
+                 "XENUS does not fabricate a volume control when the host "
+                 "does not expose one.",
+                 st_muted());
+    } else {
+        snprintf(value, sizeof(value), "%d%%%s", hw.volume_percent,
+                 hw.muted ? " (muted)" : "");
+        st_kv(x + 20, y + 54, "Output volume", value);
+        st_button(x + w - 104, y + 40, 32, 24, "-", ST_ID_SOUND_MINUS, 0,
+                  hw.volume_controllable && hw.volume_percent > 0);
+        st_button(x + w - 64, y + 40, 32, 24, "+", ST_ID_SOUND_PLUS, 0,
+                  hw.volume_controllable && hw.volume_percent < 100);
+        st_toggle_row(x + 20, y + 78, w - 48, ST_ID_SOUND_MUTE, "Mute output",
+                      "Silence all audio while keeping the current level.",
+                      hw.muted);
+        st_small(x + 20, y + 160, "Backend: UCore hardware probe (no daemon).",
+                 st_muted());
+    }
+}
+
+static void st_applications(int x, int y, int w)
+{
+    char value[128];
+    xenus_core_app_t apps[8];
+    int n = xenus_core_apps(apps, 8);
+
+    st_card(x, y, w, 180);
+    st_small(x + 20, y + 22, "APPLICATIONS", st_muted());
+    snprintf(value, sizeof(value), "%d menu entries", sc.menu_item_count);
+    st_kv(x + 20, y + 52, "Installed", value);
+    st_kv(x + 20, y + 76, "Default browser",
+          apps_browser() && *apps_browser() ? apps_browser() : "not detected");
+    snprintf(value, sizeof(value), "%d", n > 0 ? n : 0);
+    st_kv(x + 20, y + 100, "UCore app records", value);
+    st_button(x + 20, y + 126, 130, 32, "Rescan applications",
+              ST_ID_APPS_REFRESH, 0, 1);
+    st_small(x + 166, y + 146,
+             "Reads XDG desktop entries; external terminals stay supported.",
+             st_muted());
+}
+
+static const char *st_dns_text(const xenus_status_info_t *st, char *buf,
+                               size_t size)
+{
+    int i;
+    size_t used = 0;
+
+    if (!st->dns_count) {
+        snprintf(buf, size, "none");
+        return buf;
+    }
+    buf[0] = '\0';
+    for (i = 0; i < st->dns_count && used + 2 < size; i++) {
+        int n = snprintf(buf + used, size - used, "%s%s",
+                         i ? ", " : "", st->dns[i]);
+
+        if (n < 0)
+            break;
+        used += (size_t)n;
+    }
+    return buf;
+}
+
+static void st_powernet(int x, int y, int w)
+{
+    const xenus_status_info_t *st = status_snapshot();
+    char value[200];
+    char dns[200];
+    int i;
+
+    st_card(x, y, w, 186);
+    st_small(x + 20, y + 22, "NETWORK", st_muted());
+    st_button(x + w - 120, y + 12, 100, 26, "Refresh",
+              ST_ID_NET_REFRESH, 0, 1);
+    snprintf(value, sizeof(value), "%d up / %d total", st->up_count,
+             st->iface_count);
+    st_kv(x + 20, y + 50, "Interfaces",
+          st->iface_count ? value : "none visible");
+    if (st->iface_count) {
+        int idx = 0;
+
+        for (i = 0; i < st->iface_count; i++) {
+            if (st->ifaces[i].up) {
+                idx = i;
+                break;
+            }
+        }
+        snprintf(value, sizeof(value), "%s %s%s", st->ifaces[idx].name,
+                 st->ifaces[idx].address[0] ? st->ifaces[idx].address
+                                            : "(no address)",
+                 st->ifaces[idx].wireless ? " · wireless" : "");
+        st_kv(x + 20, y + 74, "Primary link", value);
+    } else {
+        st_kv(x + 20, y + 74, "Primary link", "unavailable");
+    }
+    st_kv(x + 20, y + 98, "Default route",
+          st->default_route ? st->default_iface : "none");
+    if (st->hw_valid && st->hw.wifi != XENUS_HW_UNAVAILABLE) {
+        snprintf(value, sizeof(value), "%s%s%s",
+                 st->hw.wifi_ssid[0] ? st->hw.wifi_ssid : "no SSID",
+                 st->hw.wifi_iface[0] ? " on " : "",
+                 st->hw.wifi_iface);
+        if (!st->hw.wifi_on)
+            snprintf(value, sizeof(value), "%s", "Wi-Fi off");
+    } else {
+        snprintf(value, sizeof(value), "%s", "not exposed by host");
+    }
+    st_kv(x + 20, y + 122, "Wi-Fi", value);
+    st_kv(x + 20, y + 146, "DNS", st_dns_text(st, dns, sizeof(dns)));
+    st_small(x + 20, y + 172,
+             "Link state is reported only; IP configuration stays with the host.",
+             st_muted());
+
+    y += 200;
+    st_card(x, y, w, 176);
+    st_small(x + 20, y + 22, "POWER", st_muted());
+    if (st->hw_valid && st->hw.battery == XENUS_HW_AVAILABLE) {
+        snprintf(value, sizeof(value), "%d%%%s%s", st->hw.battery_percent,
+                 st->hw.battery_status[0] ? " · " : "",
+                 st->hw.battery_status);
+    } else {
+        snprintf(value, sizeof(value), "%s", "not exposed by host");
+    }
+    st_kv(x + 20, y + 50, "Battery", value);
+    st_kv(x + 20, y + 74, "CPU governor",
+          st->governor[0] ? st->governor : "not exposed");
+    st_kv(x + 20, y + 98, "Suspend",
+          st->suspend_available ? "advertised by host kernel"
+                                : "not available");
+
+    if (st->governor_count > 0) {
+        int bw = 118;
+
+        for (i = 0; i < st->governor_count && i < 4; i++) {
+            st_button(x + 20 + i * (bw + 8), y + 112, bw, 28,
+                      st->governors[i], ST_ID_GOV_BASE + i,
+                      strcmp(st->governors[i], st->governor) == 0,
+                      st->governor_writable);
+        }
+        st_small(x + 20, y + 162,
+                 st->governor_writable
+                     ? "Writes sysfs cpufreq policy0; the host may reject it."
+                     : "CPU governor is read-only on this host.",
+                 st_muted());
+    } else {
+        st_small(x + 20, y + 128,
+                 "No cpufreq interface is exposed; power stays host-managed.",
+                 st_muted());
+    }
+}
+
+static void st_system(int x, int y, int w){
+    xenus_core_hardware_t hw;
+    const xenus_core_sysinfo_t *si = xenus_core_sysinfo();
+    char value[128];
+    int ok = xenus_core_hardware(&hw, 0) == XENUS_CORE_OK;
+
+    st_card(x, y, w, 190);
+    st_small(x + 20, y + 22, "SYSTEM", st_muted());
+    if (si) {
+        st_kv(x + 20, y + 50, "OS", si->os);
+        st_kv(x + 20, y + 74, "Kernel", si->kernel);
+        st_kv(x + 20, y + 98, "Architecture", si->arch);
+        snprintf(value, sizeof(value), "%d", si->cpus);
+        st_kv(x + 20, y + 122, "CPUs", value);
+    } else {
+        st_text(x + 20, y + 54, "System information unavailable.",
+                cfg.col_panel_fg);
+    }
+    if (ok) {
+        snprintf(value, sizeof(value), "%s%s%d%%",
+                 hw.battery == XENUS_HW_AVAILABLE ? "battery " : "battery n/a",
+                 hw.battery_status[0] ? " " : "", hw.battery_percent);
+        st_small(x + 20, y + 156, value, st_muted());
+    }
+
+    y += 204;
+    st_card(x, y, w, 108);
+    st_small(x + 20, y + 22, "SESSION", st_muted());
+    st_button(x + 20, y + 52, 150, 32, "Restart Session",
+              ST_ID_SESSION_RESTART, 0, 1);
+    st_button(x + 182, y + 52, 160, 32, "Shut Down Session",
+              ST_ID_SESSION_SHUTDOWN, 0, 1);
+    st_small(x + 20, y + 96,
+             "Restarts XENUS only; it never reboots Android or Linux.",
+             st_muted());
+}
+
+static void st_security(int x, int y, int w)
+{
+    xenus_scan_mode_t scan = xenus_security_get_scan_mode();
+    const char *name = scan == XENUS_SCAN_OFF ? "Off"
+        : scan == XENUS_SCAN_PASSIVE ? "On demand"
+        : scan == XENUS_SCAN_ALWAYS_ON ? "On access" : "Unknown";
+    int confirm = 1, restore = 0, autostart = 1;
+    char value[96];
+
+    if (xenus_channels_ready()) {
+        xenus_channels_get_bool(XENUS_CH_SECURITY, "confirm_delete", &confirm);
+        xenus_channels_get_bool(XENUS_CH_SESSION, "restore_apps", &restore);
+        xenus_channels_get_bool(XENUS_CH_SESSION, "autostart", &autostart);
+    }
+
+    st_card(x, y, w, 110);
+    st_small(x + 20, y + 22, "SECURITY", st_muted());
+    snprintf(value, sizeof(value), "%s", name);
+    st_kv(x + 20, y + 52, "Threat scan mode", value);
+    st_button(x + 20, y + 72, 160, 30, "Open Security Center",
+              ST_ID_OPEN_SECURITY, 0, 1);
+
+    y += 124;
+    st_card(x, y, w, 230);
+    st_small(x + 20, y + 22, "BEHAVIOUR", st_muted());
+    st_toggle_row(x + 20, y + 34, w - 48, ST_ID_SEC_CONFIRM,
+                  "Confirm delete",
+                  "Ask before removing files in the File Manager.", confirm);
+    st_toggle_row(x + 20, y + 76, w - 48, ST_ID_SEC_RESTORE,
+                  "Restore applications",
+                  "Allow session application restoration after an explicit opt-in.",
+                  restore);
+    st_toggle_row(x + 20, y + 118, w - 48, ST_ID_SEC_AUTOSTART,
+                  "XDG autostart",
+                  "Launch ~/.config/autostart and /etc/xdg/autostart entries.",
+                  autostart);
+    st_small(x + 20, y + 190,
+             "Scanning is provided by the existing Rust security core.",
+             st_muted());
+}
+
+static void st_about(int x, int y, int w)
+{
+    char value[128];
+    const xenus_core_sysinfo_t *si = xenus_core_sysinfo();
+
+    st_card(x, y, w, 180);
+    st_small(x + 20, y + 22, "XENUS", st_muted());
+    st_bold(x + 20, y + 58, "XENUS Desktop", cfg.col_panel_fg);
+    st_small(x + 20, y + 80, "Lightweight modular desktop environment.",
+             st_muted());
+    st_kv(x + 20, y + 110, "Shell version", XENUS_VERSION);
+    snprintf(value, sizeof(value), "%s", xenus_core_version());
+    st_kv(x + 20, y + 134, "UCore version", value);
+    st_kv(x + 20, y + 158, "App API", XENUS_API_VERSION_STRING);
+
+    y += 194;
+    st_card(x, y, w, 130);
+    st_small(x + 20, y + 22, "RUNTIME", st_muted());
+    snprintf(value, sizeof(value), "%d x %d", sc.sw, sc.sh);
+    st_kv(x + 20, y + 50, "Display", value);
+    if (si) {
+        snprintf(value, sizeof(value), "%s", si->hostname);
+        st_kv(x + 20, y + 74, "Host", value);
+        snprintf(value, sizeof(value), "%lu MB", si->mem_total_mb);
+        st_kv(x + 20, y + 98, "Memory", value);
+    }
+    st_small(x + 20, y + 122,
+             "Built with C11, POSIX and a Rust UCore. No telemetry.",
+             st_muted());
+}
+
 static void st_placeholder(int x, int y, int w)
 {
     int card_h = 176;
@@ -679,6 +1160,22 @@ static void st_content(void)
         st_personalization(x, y, w);
     else if (st_page == ST_PAGE_DESKTOP)
         st_desktop(x, y, w);
+    else if (st_page == ST_PAGE_DISPLAY)
+        st_display(x, y, w);
+    else if (st_page == ST_PAGE_INPUT)
+        st_input(x, y, w);
+    else if (st_page == ST_PAGE_SOUND)
+        st_sound(x, y, w);
+    else if (st_page == ST_PAGE_APPLICATIONS)
+        st_applications(x, y, w);
+    else if (st_page == ST_PAGE_SYSTEM)
+        st_system(x, y, w);
+    else if (st_page == ST_PAGE_POWERNET)
+        st_powernet(x, y, w);
+    else if (st_page == ST_PAGE_SECURITY)
+        st_security(x, y, w);
+    else if (st_page == ST_PAGE_ABOUT)
+        st_about(x, y, w);
     else
         st_placeholder(x, y, w);
 
@@ -779,14 +1276,23 @@ static void st_apply_panel_height(int delta)
 
 static void st_apply_wallpaper(const char *path)
 {
+    int rc;
+
     if (settings_prefs_set_wallpaper(path) != 0) {
         st_error_status("Wallpaper not saved");
         return;
     }
-    if (path && *path)
+    if (path && *path) {
+        rc = wallpaper_set(path);
+        if (rc != 0) {
+            st_error_status(wallpaper_last_error());
+            return;
+        }
         st_set_status("Wallpaper applied and saved.");
-    else
+    } else {
+        (void)wallpaper_clear();
         st_set_status("Gradient wallpaper restored.");
+    }
     shell_refresh_theme();
 }
 
@@ -890,9 +1396,183 @@ static void st_action(int id)
             st_draw();
         }
         break;
+    case ST_ID_INPUT_DELAY_MINUS:
+    case ST_ID_INPUT_DELAY_PLUS: {
+        int delay = 250, rate = 25;
+        char layout[64];
+
+        st_input_query(&delay, &rate, layout, sizeof(layout));
+        delay += (id == ST_ID_INPUT_DELAY_PLUS) ? 25 : -25;
+        if (delay < 100) delay = 100;
+        if (delay > 2000) delay = 2000;
+        st_input_apply(delay, rate);
+        st_set_status("Keyboard repeat delay applied.");
+        st_draw();
+        break;
+    }
+    case ST_ID_INPUT_RATE_MINUS:
+    case ST_ID_INPUT_RATE_PLUS: {
+        int delay = 250, rate = 25;
+        char layout[64];
+
+        st_input_query(&delay, &rate, layout, sizeof(layout));
+        rate += (id == ST_ID_INPUT_RATE_PLUS) ? 1 : -1;
+        if (rate < 1) rate = 1;
+        if (rate > 100) rate = 100;
+        st_input_apply(delay, rate);
+        st_set_status("Keyboard repeat rate applied.");
+        st_draw();
+        break;
+    }
+    case ST_ID_DISPLAY_MODE_BASE:
+    case ST_ID_DISPLAY_MODE_BASE + 1:
+    case ST_ID_DISPLAY_MODE_BASE + 2:
+    case ST_ID_DISPLAY_MODE_BASE + 3: {
+        static const char *keys[4] = { "fill", "fit", "center", "stretch" };
+        int mode = id - ST_ID_DISPLAY_MODE_BASE;
+
+        if (xenus_channels_ready()) {
+            if (xenus_channels_set_string(XENUS_CH_DISPLAY, "wallpaper_mode",
+                                          keys[mode]) != XENUS_OK ||
+                xenus_channels_save() != XENUS_OK) {
+                st_error_status("Wallpaper mode not saved");
+                break;
+            }
+        }
+        if (wallpaper_set_mode(mode) != 0 &&
+            wallpaper_current_path()[0]) {
+            st_error_status(wallpaper_last_error());
+            break;
+        }
+        st_set_status("Wallpaper scaling updated.");
+        st_draw();
+        break;
+    }
+    case ST_ID_SOUND_DETECT: {
+        xenus_core_hardware_t hw;
+
+        if (xenus_core_hardware(&hw, 1) != XENUS_CORE_OK) {
+            st_error_status("Audio probe failed");
+            break;
+        }
+        st_set_status(hw.volume == XENUS_HW_AVAILABLE
+                          ? "Audio device detected."
+                          : "No controllable audio device was found.");
+        st_draw();
+        break;
+    }
+    case ST_ID_SOUND_MINUS:
+    case ST_ID_SOUND_PLUS: {
+        xenus_core_hardware_t hw;
+        int v;
+
+        if (xenus_core_hardware(&hw, 0) != XENUS_CORE_OK ||
+            hw.volume != XENUS_HW_AVAILABLE || !hw.volume_controllable) {
+            st_error_status("Audio control is unavailable");
+            break;
+        }
+        v = hw.volume_percent + (id == ST_ID_SOUND_PLUS ? 5 : -5);
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        if (xenus_core_volume_set(v) != XENUS_CORE_OK) {
+            st_error_status("The host rejected the volume change");
+            break;
+        }
+        st_set_status("Output volume updated.");
+        st_draw();
+        break;
+    }
+    case ST_ID_SOUND_MUTE: {
+        xenus_core_hardware_t hw;
+
+        if (xenus_core_hardware(&hw, 0) != XENUS_CORE_OK ||
+            hw.volume != XENUS_HW_AVAILABLE) {
+            st_error_status("Audio control is unavailable");
+            break;
+        }
+        if (xenus_core_volume_mute(!hw.muted) != XENUS_CORE_OK) {
+            st_error_status("The host rejected the mute change");
+            break;
+        }
+        st_set_status(hw.muted ? "Output unmuted." : "Output muted.");
+        st_draw();
+        break;
+    }
+    case ST_ID_NET_REFRESH:
+        status_invalidate();
+        status_snapshot();
+        st_set_status("Network and power status refreshed.");
+        st_draw();
+        break;
+    case ST_ID_GOV_BASE:
+    case ST_ID_GOV_BASE + 1:
+    case ST_ID_GOV_BASE + 2:
+    case ST_ID_GOV_BASE + 3: {
+        const xenus_status_info_t *live = status_snapshot();
+        int idx = id - ST_ID_GOV_BASE;
+        char chosen[24];
+
+        if (idx >= live->governor_count) {
+            st_error_status("That CPU governor is no longer available.");
+            break;
+        }
+        snprintf(chosen, sizeof(chosen), "%s", live->governors[idx]);
+        if (status_set_governor(chosen) == 0) {
+            st_set_status("CPU governor changed.");
+            panel_update();
+        } else {
+            st_error_status(status_last_error());
+        }
+        st_draw();
+        break;
+    }
+    case ST_ID_APPS_REFRESH:
+        apps_scan();
+        panel_update();
+        desktop_refresh();
+        st_set_status("Application list refreshed.");
+        st_draw();
+        break;
+    case ST_ID_SESSION_RESTART:
+        settings_hide();
+        session_logout_dialog_show();
+        break;
+    case ST_ID_SESSION_SHUTDOWN:
+        settings_hide();
+        session_logout_dialog_show();
+        break;
+    case ST_ID_SEC_CONFIRM:
+    case ST_ID_SEC_RESTORE:
+    case ST_ID_SEC_AUTOSTART: {
+        const char *ch = id == ST_ID_SEC_RESTORE || id == ST_ID_SEC_AUTOSTART
+                             ? XENUS_CH_SESSION : XENUS_CH_SECURITY;
+        const char *key = id == ST_ID_SEC_CONFIRM ? "confirm_delete"
+            : id == ST_ID_SEC_RESTORE ? "restore_apps" : "autostart";
+        int v = 1;
+
+        if (xenus_channels_ready()) {
+            xenus_channels_get_bool(ch, key, &v);
+            if (xenus_channels_set_bool(ch, key, !v) != XENUS_OK ||
+                xenus_channels_save() != XENUS_OK) {
+                st_error_status("Security preference not saved");
+                break;
+            }
+        }
+        st_set_status("Security preference updated.");
+        st_draw();
+        break;
+    }
+    case ST_ID_OPEN_SECURITY:
+        settings_hide();
+        security_gui_toggle();
+        break;
+    case ST_ID_OPEN_SYSTEM:
+        settings_hide();
+        system_center_toggle();
+        break;
     default:
-        if (id >= ST_ID_WALL_ITEM_BASE && id < ST_ID_WALL_ITEM_BASE +
-            ST_WALL_ROWS) {
+        if (id >= ST_ID_WALL_ITEM_BASE &&
+            id < ST_ID_WALL_ITEM_BASE + ST_WALL_ROWS) {
             int idx = st_wall_page * ST_WALL_ROWS +
                       (id - ST_ID_WALL_ITEM_BASE);
 
@@ -932,6 +1612,7 @@ void settings_show(void)
         ui_shape_round(st_win, ST_W, ST_H, 14);
     }
     settings_prefs_reload();
+    st_input_cached = 0;
     wall_scan();
     st_status[0] = '\0';
     st_open = 1;

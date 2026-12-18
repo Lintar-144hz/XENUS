@@ -1,0 +1,144 @@
+.TH XENUS 1 "December 2026" "XENUS 1.0" "User Commands"
+.SH NAME
+xenus \- Solo Coding Desktop Environment
+.SH SYNOPSIS
+.B xenus
+.RB [ \-c
+.IR FILE ]
+.RB [ \-v ]
+.RB [ \-h ]
+.br
+.B xenus run
+.RI [ options ]
+.I application
+.RI [ arguments ...]
+.SH DESCRIPTION
+.B XENUS
+is a lightweight X11 desktop environment built with C11, POSIX and a Rust
+user-space core (UCore).  It provides a native window manager, a menu bar
+("Harbor"), a dock, a file manager, notifications, a system tray and a
+settings application.  It never starts a daemon or a background thread: one
+event loop owns the X connection and optional sockets.
+.PP
+Hardware and network capabilities are detected, not simulated.  A feature the
+host does not expose (for example Wi-Fi control in a container) is shown as
+unavailable.
+.SH OPTIONS
+.TP
+.BI \-c " FILE"
+Read configuration from
+.I FILE
+instead of
+.IR ~/.config/xenus/config .
+.TP
+.B \-v
+Print the version and exit.
+.TP
+.B \-h
+Print usage, key bindings and exit.
+.TP
+.B run \-\-help
+Describe the universal application runner.  \fBxenus run\fP launches a GUI or
+terminal application without a shell wrapper and can detach with the options
+documented by that command.
+.SH KEY BINDINGS
+.TP
+.B Alt+F4
+Close the focused window.
+.TP
+.B Alt+Tab
+Switch windows.
+.TP
+.B Alt+F2
+Run a command.
+.TP
+.B Alt+Space
+Open the application menu.
+.TP
+.B Alt+Enter
+Start the configured terminal.
+.TP
+.B Alt+E
+Open the file manager.
+.TP
+.B Alt+F
+Open the File menu.
+.TP
+.B Alt+S
+Open the Security Center.
+.TP
+.B Alt+C
+Open the Control Center.
+.TP
+.B Alt+I
+Open Settings.
+.TP
+.B Alt+V
+Open the clipboard history.
+.TP
+.B Alt+D
+Show the desktop.
+.TP
+.B Alt+Up
+Maximize the focused window.
+.TP
+.B Alt+Down
+Minimize the focused window.
+.TP
+.B Alt+Left / Alt+Right
+Snap the focused window to the left or right half.
+.TP
+.B Alt+drag
+Move a window.  Alt+right-drag resizes it.
+.SH FILES
+.TP
+.I ~/.config/xenus/config
+User configuration managed by the Config Manager.
+.TP
+.I ~/.config/xenus/*
+Named channels such as
+.IR xenus.panel ,
+.IR xenus.session ,
+.IR xenus.wallpaper
+and
+.IR xenus.security .
+.TP
+.I $XDG_STATE_HOME/xenus/session.conf
+Opt-in session restore state.
+.TP
+.I /usr/share/xenus
+Installed configuration sample and documentation.
+.TP
+.I /usr/share/xsessions/xenus.desktop
+X session entry used by display managers.
+.SH ENVIRONMENT
+.TP
+.B DISPLAY
+Required; XENUS is an X11 desktop.
+.TP
+.B XENUS_CONFIG
+Overrides the user configuration path.
+.TP
+.B XENUS_SYSTEM_CONFIG
+System-wide configuration defaults.
+.TP
+.B XDG_STATE_HOME
+Location of session state (default
+.IR ~/.local/state ).
+.SH EXIT STATUS
+Zero on a clean shutdown.  A non-zero status reports startup failure (for
+example no X display) or the exit status returned by \fBxenus run\fP.
+.SH LIMITATIONS
+Wayland is not supported.  Suspend, reboot and host power management remain
+owned by the operating system; XENUS only offers a session restart or
+shutdown.  Wi-Fi, Bluetooth and brightness controls work only when the host
+exposes a controllable backend, and CPU governor changes require permission to
+write sysfs.
+.SH SEE ALSO
+.BR X (7),
+.BR feh (1),
+.BR xterm (1)
+.PP
+The installed documentation under
+.I /usr/share/xenus/docs
+covers installation, UCore, the runner and the application API.

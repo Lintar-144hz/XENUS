@@ -11,6 +11,8 @@
 #include "xenus.h"
 #include "settings_prefs.h"
 
+#include <xenus/wallpaper.h>
+
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -775,6 +777,10 @@ static void desk_set_wallpaper(void)
     if (settings_prefs_set_wallpaper(icons[sel].path) != 0) {
         msgbox_show("Wallpaper not saved",
                     "Could not save wallpaper preference.");
+        return;
+    }
+    if (wallpaper_set(icons[sel].path) != 0) {
+        msgbox_show("Wallpaper not applied", wallpaper_last_error());
         return;
     }
     shell_refresh_theme();

@@ -224,13 +224,13 @@ static void test_android_tree(const char *root)
     CHECK(hal_module_get_info(HAL_MODULE_GPU, &mi) == HAL_OK &&
               strcmp(mi.backend, "android") == 0,
           "android gpu backend");
-    CHECK(mi.capabilities == HAL_GPU_CAP_RENDER, "kgsl caps render only");
+    CHECK(mi.capabilities == 0, "kgsl caps stay unverified");
     CHECK(hal_gpu_count() == 1, "kgsl count 1");
     CHECK(hal_gpu_primary(&gpu) == HAL_OK, "kgsl primary ok");
-    CHECK(strcmp(gpu.name, "Adreno (kgsl-3d0)") == 0, "kgsl name");
+    CHECK(strcmp(gpu.name, "Qualcomm KGSL GPU") == 0, "kgsl name");
     CHECK(strcmp(gpu.vendor, "Qualcomm") == 0, "kgsl vendor");
     CHECK(strcmp(gpu.driver, "kgsl") == 0, "kgsl driver");
-    CHECK(gpu.render_capable, "kgsl render capable");
+    CHECK(!gpu.render_capable, "kgsl render capability is not claimed");
     CHECK(!gpu.modeset_capable, "kgsl no modeset");
 
     CHECK(hal_module_get_info(HAL_MODULE_BLUETOOTH, &mi) == HAL_OK &&

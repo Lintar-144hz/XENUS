@@ -142,6 +142,81 @@ pub unsafe extern "C" fn xenus_core_app_launch(index: i32) -> i32 {
     apps::launch(index)
 }
 
+// ------------------------------------------------------- app registry ----
+//
+// Internal surface used by src/apps.c.  `xenus_apps_menu_build` lays out the
+// start menu; the entry layout matches MenuEntry in src/xenus.h exactly.
+
+#[no_mangle]
+pub unsafe extern "C" fn xenus_apps_menu_build(
+    pinned: *const apps::MenuEntry,
+    pinned_n: i32,
+    terminal: *const c_char,
+    out: *mut apps::MenuEntry,
+    max: i32,
+) -> i32 {
+    if out.is_null() || max <= 0 {
+        return 0;
+    }
+    let dst = core::slice::from_raw_parts_mut(out, max as usize);
+    let src: &[apps::MenuEntry] = if pinned.is_null() || pinned_n <= 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(pinned, pinned_n as usize)
+    };
+    apps::menu_build(src, bytes(terminal).unwrap_or(b""), dst)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xenus_apps_autostart(
+    terminal: *const c_char,
+    out: *mut apps::MenuEntry,
+    max: i32,
+) -> i32 {
+    if out.is_null() || max <= 0 {
+        return 0;
+    }
+    apps::autostart(
+        bytes(terminal).unwrap_or(b""),
+        core::slice::from_raw_parts_mut(out, max as usize),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xenus_apps_pick(
+    kind: i32,
+    out: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    if out.is_null() || out_len == 0 {
+        return 0;
+    }
+    let buf = core::slice::from_raw_parts_mut(out as *mut u8, out_len);
+    apps::detect(kind, buf) as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xenus_apps_have(name: *const c_char) -> i32 {
+    match bytes(name) {
+        Some(b) if !b.is_empty() => apps::have(b) as i32,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xenus_apps_file_kind(path: *const c_char) -> i32 {
+    apps::file_kind(bytes(path).unwrap_or(b""))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn xenus_apps_is_gui(
+    kind: i32,
+    name: *const c_char,
+) -> i32 {
+    apps::is_gui(kind, bytes(name).unwrap_or(b"")) as i32
+}
+
+
 #[no_mangle]
 pub unsafe extern "C" fn xenus_core_services(out: *mut Service, max: i32) -> i32 {
     if out.is_null() || max <= 0 {

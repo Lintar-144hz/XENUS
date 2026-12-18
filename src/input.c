@@ -3,6 +3,8 @@
  */
 #include "xenus.h"
 
+#include <xenus/clipboard.h>
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -76,6 +78,7 @@ void input_grab_keys(void)
     grab_key(XK_s, Mod1Mask);               /* security center */
     grab_key(XK_c, Mod1Mask);               /* control center */
     grab_key(XK_n, Mod1Mask);               /* notification center */
+    grab_key(XK_v, Mod1Mask);               /* clipboard history */
     grab_key(XK_x, Mod1Mask);
     grab_key(XK_i, Mod1Mask);               /* system center */
     grab_key(XK_Left, Mod1Mask | ControlMask);
@@ -447,6 +450,10 @@ void handle_key_press(XKeyEvent *ev)
             notification_center_key(ev);
             return;
         }
+        if (clipboard_open() && ev->window == clipboard_window()) {
+            clipboard_key(ev);
+            return;
+        }
         if (text_editor_open_state() && ev->window == text_editor_window()) {
             text_editor_key(ev);
             return;
@@ -538,6 +545,9 @@ void handle_key_press(XKeyEvent *ev)
     case XK_n:
         notification_center_toggle();
         break;
+    case XK_v:
+        clipboard_toggle();
+        break;
     case XK_x:
         system_center_toggle();
         break;
@@ -560,6 +570,8 @@ void handle_button_press(XButtonEvent *ev)
     if (control_center_button(ev))
         return;
     if (notification_center_button(ev))
+        return;
+    if (clipboard_button(ev))
         return;
     if (text_editor_button(ev))
         return;

@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int checks;
@@ -185,6 +186,27 @@ int main(void)
     if (hw.volume == XENUS_HW_UNAVAILABLE)
         CHECK(hw.volume_percent == 0, "unavailable volume has no fake level");
 
+    /*
+     * The 4 s snapshot TTL must never fall back to the slow command
+     * bridges: the panel and Settings read hardware() from the UI event
+     * loop, so a refresh after the TTL has to stay sysfs-only.  The old
+     * behavior spent ~1 s in termux-* probes here and froze the shell.
+     */
+    {
+        struct timespec t0, t1, pause = { 4, 200000000 };
+        long ms;
+
+        nanosleep(&pause, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        CHECK(xenus_core_hardware(&hw, 0) == XENUS_CORE_OK,
+              "hardware refresh after TTL succeeds");
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+             (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+        printf("ucore_test: TTL hardware refresh took %ld ms\n", ms);
+        CHECK(ms < 500, "TTL hardware refresh stays off the command bridges");
+    }
+
     xenus_core_dnd_set(1);
     CHECK(xenus_core_dnd_get() == 1, "dnd can be enabled");
     xenus_core_dnd_set(0);
@@ -249,6 +271,19 @@ int main(void)
           "repeated initialization succeeds");
     CHECK(strcmp(xenus_core_config_path(), "/tmp/xenus-ucore-test.conf") == 0,
           "config path preserved across ABI");
+    {
+        struct timespec t0, t1;
+        long ms;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        CHECK(xenus_core_hardware(&hw, 0) == XENUS_CORE_OK,
+              "first snapshot after reinit succeeds");
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        ms = (t1.tv_sec - t0.tv_sec) * 1000L +
+             (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+        printf("ucore_test: first snapshot after reinit took %ld ms\n", ms);
+        CHECK(ms < 500, "first snapshot paints from sysfs, not command bridges");
+    }
     CHECK(xenus_core_init(NULL) == XENUS_CORE_ERR_STATE,
           "double init rejected after reinit");
     xenus_core_shutdown();

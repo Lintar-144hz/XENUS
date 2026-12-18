@@ -5,6 +5,7 @@
 #include "motion.h"
 
 #include <xenus/notification.h>
+#include <xenus/wallpaper.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -504,35 +505,6 @@ static int client_geom_animate(Client *c, int duration, motion_done_fn done)
     return 1;
 }
 
-/* build "grow out of the dock icon" keyframes */
-static void geom_open_keys(Client *c)
-{
-    int w1 = frame_w(c);
-    int h1 = frame_h(c);
-    int cx = sc.sw / 2, cy = sc.sh - 60, iw = 42, ih = 42;
-    int ow, oh;
-
-    dock_client_anchor(c, &cx, &cy, &iw, &ih);
-    if (iw < 24)
-        iw = 24;
-    if (ih < 24)
-        ih = 24;
-
-    c->anim_nkeys = MOTION_KEYS;
-    geom_key(c, 0, cx - iw / 2, cy - ih / 2, iw, ih);
-    ow = w1 + w1 * 4 / 100;
-    oh = h1 + h1 * 4 / 100;
-    if (ow > sc.sw)
-        ow = sc.sw;
-    if (oh > sc.sh)
-        oh = sc.sh;
-    geom_key(c, 1, c->x + (w1 - ow) / 2, c->y + (h1 - oh) / 2, ow, oh);
-    geom_key(c, 2, c->x, c->y, w1, h1);
-    c->anim_split = 0.64f;
-    c->anim_ease0 = MOTION_EASE_IN_OUT;
-    c->anim_ease1 = MOTION_EASE_OUT_QUINT;
-}
-
 /* build "collapse and fly into the dock icon" keyframes */
 static void geom_dock_keys(Client *c)
 {
@@ -574,21 +546,13 @@ static void geom_dock_keys(Client *c)
 
 static int client_geom_open(Client *c)
 {
-    if (!cfg.animations || c->frame == None || frame_w(c) < 2 ||
-        frame_h(c) < 2) {
-        client_set_opacity(c, 1.0f);
+    if (!c)
         return 0;
-    }
-    geom_open_keys(c);
-    c->fade_from = 0.0f;
-    c->fade_to = 1.0f;
-    c->has_fade = 1;
-    if (!client_geom_animate(c, 260, client_geom_sync_done)) {
-        c->has_fade = 0;
-        client_set_opacity(c, 1.0f);
-        return 0;
-    }
-    return 1;
+    /* Instant open: the first painted frame is already the final geometry.
+       A tween only delays the usable window on a slow device. */
+    c->has_fade = 0;
+    client_set_opacity(c, 1.0f);
+    return 0;
 }
 
 static int client_geom_to_dock(Client *c, motion_done_fn done, int duration)
@@ -913,73 +877,14 @@ static void send_close_request(Client *c)
     }
 }
 
-/*
- * The close gesture parks the frame on its dock icon.  Send the request
- * while the frame is still in that final pose: snapping it back to full
- * size first made the desktop flash for one or two frames before the
- * application actually went away.
- *
- * A well-behaved client destroys the window and unmanage() cancels this
- * grace tween.  Only an application that ignores WM_DELETE_WINDOW needs
- * the frame restored, and it then gets a short, quiet pause to answer.
- */
-static void close_grace_step(void *ctx, float t)
-{
-    (void)ctx;
-    (void)t;
-}
-
-static void close_grace_done(void *ctx)
-{
-    Client *c = ctx;
-
-    if (!client_find(c->win))
-        return;
-    if (c->closing) {
-        /* the application ignored WM_DELETE_WINDOW: bring the frame back
-           with the normal open gesture instead of a one-frame snap */
-        c->closing = 0;
-        if (!client_geom_open(c)) {
-            frame_sync(c);
-            frame_paint(c);
-        }
-        panel_update();
-    }
-}
-
-static void close_anim_done(void *ctx)
-{
-    Client *c = ctx;
-
-    if (!client_find(c->win))
-        return;
-    send_close_request(c);
-    if (!motion_start(MOTION_CH_GEOMETRY, c, 1200, MOTION_LINEAR,
-                      close_grace_step, close_grace_done, c)) {
-        c->closing = 0;
-        frame_sync(c);
-        frame_paint(c);
-    }
-}
-
+/* Close is immediate: ask the client at once and let it tear down.  A
+ * dock tween here only delays the teardown the user already asked for. */
 void close_client(Client *c)
 {
     if (!c)
         return;
-    if (c->closing)
-        return;                         /* gesture already in flight */
-    if (!cfg.animations || c->frame == None || c->minimized ||
-        !client_has_delete(c)) {
-        send_close_request(c);
-        return;
-    }
-
-    c->closing = 1;
     motion_cancel(MOTION_CH_FOCUS, c, 0);
-    if (!client_geom_to_dock(c, close_anim_done, 220)) {
-        c->closing = 0;
-        send_close_request(c);
-    }
+    send_close_request(c);
 }
 
 void cycle_windows(int dir)
@@ -1815,6 +1720,7 @@ void workspace_switch(int index)
     ws_trans.dir = index > ws_trans.from ? 1 : -1;
     sc.workspace = index;
     sc.workspace_count = XENUS_WORKSPACES;
+    wallpaper_workspace_changed(index);
 
     for (c = sc.clients; c; c = c->next) {
         if (c->workspace == index && !c->minimized) {

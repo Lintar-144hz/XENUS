@@ -7,9 +7,16 @@
 #include "auth_screen.h"
 #include "cache.h"
 #include "settings_prefs.h"
+#include <xenus/session.h>
+#include <xenus/tray.h>
+#include <xenus/notification_service.h>
+#include <xenus/wallpaper.h>
+#include <xenus/clipboard.h>
+#include <xenus/status.h>
 
 #include <xenus/app.h>
 #include <xenus/bios.h>
+#include <xenus/config_channels.h>
 #include <xenus/net.h>
 #include <xenus/event.h>
 #include <xenus/plugin.h>
@@ -336,7 +343,7 @@ static void setup_wallpaper(void)
     XSetWindowBackgroundPixmap(sc.dpy, sc.root, wallpaper_pm);
     XClearWindow(sc.dpy, sc.root);
     XFlush(sc.dpy);
-    wallpaper_apply();                  /* image wallpaper overrides gradient */
+    wallpaper_manager_init();           /* image wallpaper overrides gradient */
 }
 
 /* Rebuild every shell surface after a live theme / accent change. */
@@ -403,6 +410,11 @@ static void dispatch(XEvent *ev)
     }
 
     switch (ev->type) {
+    case ClientMessage:
+        if (tray_handle_event(ev))
+            break;
+        handle_client_message(&ev->xclient);
+        break;
     case MapRequest:
         handle_map_request(&ev->xmaprequest);
         break;
@@ -423,14 +435,20 @@ static void dispatch(XEvent *ev)
             dock_leave();
         break;
     case KeyPress:
-        handle_key_press(&ev->xkey);
+        if (session_dialog_open())
+            session_dialog_key(&ev->xkey);
+        else
+            handle_key_press(&ev->xkey);
         break;
     case ButtonPress:
-        handle_button_press(&ev->xbutton);
+        if (!session_dialog_button(&ev->xbutton))
+            handle_button_press(&ev->xbutton);
         break;
     case ButtonRelease:
         break;
     case MotionNotify:
+        if (session_dialog_motion(&ev->xmotion))
+            break;
         if (msgbox_motion(&ev->xmotion))
             break;
         if (system_center_motion(&ev->xmotion))
@@ -440,6 +458,8 @@ static void dispatch(XEvent *ev)
         if (control_center_motion(&ev->xmotion))
             break;
         if (notification_center_motion(&ev->xmotion))
+            break;
+        if (clipboard_motion(&ev->xmotion))
             break;
         if (security_gui_motion(&ev->xmotion))
             break;
@@ -456,6 +476,10 @@ static void dispatch(XEvent *ev)
             handle_frame_motion(&ev->xmotion);
         break;
     case Expose:
+        if (session_dialog_expose(&ev->xexpose))
+            break;
+        if (clipboard_expose(&ev->xexpose))
+            break;
         if (ev->xexpose.window == sc.root)
             desktop_expose(&ev->xexpose);
         else
@@ -466,8 +490,9 @@ static void dispatch(XEvent *ev)
         if (ev->xproperty.window == sc.root)
             desktop_root_property(&ev->xproperty);
         break;
-    case ClientMessage:
-        handle_client_message(&ev->xclient);
+    case SelectionRequest:
+    case SelectionClear:
+        clipboard_handle_event(ev);
         break;
     case MappingNotify:
         handle_mapping_notify(&ev->xmapping);
@@ -502,9 +527,12 @@ static void event_loop(void)
             security_gui_redraw();
         }
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         int np = 1;
+        int sec_idx = -1;
+        int dbus_idx = -1;
         int wfd;
+        int dfd;
         int timeout;
         int rc;
         int processed = 0;
@@ -546,10 +574,19 @@ static void event_loop(void)
 
         wfd = xenus_security_watch_fd();
         if (wfd >= 0) {
-            pfds[1].fd = wfd;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            np = 2;
+            sec_idx = np;
+            pfds[sec_idx].fd = wfd;
+            pfds[sec_idx].events = POLLIN;
+            pfds[sec_idx].revents = 0;
+            np++;
+        }
+        dfd = notification_service_fd();
+        if (dfd >= 0) {
+            dbus_idx = np;
+            pfds[dbus_idx].fd = dfd;
+            pfds[dbus_idx].events = POLLIN;
+            pfds[dbus_idx].revents = 0;
+            np++;
         }
 
         /* If the X queue is still busy, poll without blocking. */
@@ -566,6 +603,9 @@ static void event_loop(void)
             if (ats >= 0 && (timeout < 0 || ats < timeout))
                 timeout = ats;
         }
+        if (notification_service_ready() &&
+            (timeout < 0 || timeout > 1000))
+            timeout = 1000;     /* notification expiry stays responsive */
         rc = poll(pfds, (nfds_t)np, timeout);
 
         if (rc < 0) {
@@ -581,16 +621,16 @@ static void event_loop(void)
             break;
         }
 
-        if (np == 2) {
+        if (sec_idx >= 0) {
             short errors = POLLERR | POLLHUP | POLLNVAL;
 
-            if (pfds[1].revents & errors) {
+            if (pfds[sec_idx].revents & errors) {
                 log_msg("security watcher poll error: 0x%x",
-                        (unsigned int)pfds[1].revents);
+                        (unsigned int)pfds[sec_idx].revents);
                 break;
             }
 
-            if (pfds[1].revents & POLLIN) {
+            if (pfds[sec_idx].revents & POLLIN) {
                 xenus_security_pump();
 
                 if (xenus_bait_enabled())
@@ -600,9 +640,19 @@ static void event_loop(void)
             }
         }
 
+        if (dbus_idx >= 0 && (pfds[dbus_idx].revents & (POLLIN | POLLERR |
+                                                       POLLHUP)))
+            notification_service_tick();
+        else if (notification_service_ready())
+            notification_service_tick();
+
         motion_tick();
         panel_tick();
         dock_tick();
+        session_dialog_tick();
+
+        if (session_pending_action() != SESSION_ACTION_NONE)
+            sc.running = 0;
     }
 }
 
@@ -610,6 +660,12 @@ static void event_loop(void)
 
 static void cleanup(void)
 {
+    clipboard_cleanup();
+    clipboard_shutdown();
+    notification_service_stop();
+    wallpaper_manager_shutdown();
+    status_shutdown();
+    session_shutdown();
     system_center_cleanup();
     settings_cleanup();
     settings_prefs_shutdown();
@@ -624,6 +680,7 @@ static void cleanup(void)
     xenus_plugins_shutdown();
     xenus_net_shutdown();
     xenus_app_shutdown();
+    xenus_channels_shutdown();
 
     overview_cleanup();
     menu_hide();
@@ -652,6 +709,7 @@ static void cleanup(void)
     XUngrabKeyboard(sc.dpy, CurrentTime);
     XUngrabPointer(sc.dpy, CurrentTime);
 
+    tray_shutdown();
     panel_destroy();
     if (sc.menu != None) {
         XDestroyWindow(sc.dpy, sc.menu);
@@ -865,6 +923,14 @@ int main(int argc, char **argv)
         log_msg("Settings preferences unavailable: %s",
                 settings_prefs_error());
 
+    /* Namespaced configuration channels share the same user file and post
+     * change events through the existing App API queue. */
+    if (xenus_channels_init(NULL, NULL) != XENUS_OK)
+        log_msg("Configuration channels unavailable: %s",
+                xenus_channels_error());
+    else if (xenus_channels_load() != XENUS_OK)
+        log_msg("Configuration channels: %s", xenus_channels_error());
+
     /* XENUS BIOS startup flags are optional: no store means normal boot with
        no delay.  Safe mode is consumed here so the setup app can recover a
        desktop that would otherwise start plugins or motion. */
@@ -916,6 +982,7 @@ int main(int argc, char **argv)
     }
 
     sc.screen = DefaultScreen(sc.dpy);
+    sc.visual = DefaultVisual(sc.dpy, sc.screen);
     sc.root = RootWindow(sc.dpy, sc.screen);
     sc.sw = DisplayWidth(sc.dpy, sc.screen);
     sc.sh = DisplayHeight(sc.dpy, sc.screen);
@@ -989,9 +1056,44 @@ int main(int argc, char **argv)
 
     apps_scan();
     panel_create();
+    if (tray_init() != 0)
+        log_msg("tray: protocol host unavailable (another tray owner?)");
     manage_existing();
     desktop_init();
     panel_update();
+
+    /* Session state is restored after the shell exists so workspace and
+     * application restoration can use the live window manager. */
+    session_init();
+    session_restore_workspace();
+    {
+        int autostart = 1;
+
+        if (xenus_channels_ready() &&
+            xenus_channels_get_bool(XENUS_CH_SESSION, "autostart",
+                                    &autostart) == XENUS_OK &&
+            autostart) {
+            int n = session_autostart_run();
+
+            if (n > 0)
+                log_msg("session: %d autostart entr%s started", n,
+                        n == 1 ? "y" : "ies");
+        }
+    }
+    session_restore_apps();
+    panel_update();
+
+    /* The first hardware probe may block on Termux/Android command bridges
+     * for about a second.  Flush the already-queued shell windows first so
+     * the panel and EWMH properties are visible while it runs instead of
+     * leaving a blank screen until the event loop starts. */
+    XFlush(sc.dpy);
+    status_init();
+
+    if (clipboard_init() != 0)
+        log_msg("clipboard: selection owner unavailable");
+    if (notification_service_start() != 0)
+        log_msg("notifications: %s", notification_service_status());
 
 
     xenus_security_init(NULL);        /* scanner + policy + audit + gate */
@@ -1005,6 +1107,23 @@ int main(int argc, char **argv)
 
     event_loop();
 
-    cleanup();
+    {
+        int action = session_pending_action();
+
+        session_consume_action();
+        cleanup();
+
+        if (action == SESSION_ACTION_RESTART) {
+            /* Restart the XENUS session process only; never the host. */
+            char exe[512];
+            ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+
+            if (n > 0) {
+                exe[n] = '\0';
+                execl(exe, "xenus", "-c", cfg.config_path, (char *)NULL);
+            }
+            log_msg("session: restart requested but /proc/self/exe failed");
+        }
+    }
     return 0;
 }

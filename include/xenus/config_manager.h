@@ -77,6 +77,7 @@ typedef struct {
     char user_path[XENUS_CFG_PATH_LEN];
     char last_error[XENUS_CFG_ERROR_LEN];
     int ignore_unknown;
+    int notify_changes;          /* post CONFIG_CHANGED events for edits */
 } xenus_config_manager_t;
 
 /* Reset a manager to an empty schema and no paths. */
@@ -142,6 +143,51 @@ int xenus_cfg_reset_user(xenus_config_manager_t *m, const char *key);
 
 /* Validate every effective value against the schema. */
 int xenus_cfg_validate(const xenus_config_manager_t *m);
+
+/* ---------------------------------------------------------- channels -- */
+
+/*
+ * Namespaced configuration.  A channel is a dot-separated prefix such as
+ * "xenus.session"; define_channel() registers every spec key as
+ * "channel.key" without requiring the caller to build the strings.
+ *
+ * Channel names are validated with the same character set as keys so a
+ * channel can never escape the configuration namespace.
+ */
+#define XENUS_CFG_CHANNEL_LEN 48
+
+int xenus_cfg_define_channel(xenus_config_manager_t *m, const char *channel,
+                             const xenus_cfg_spec_t *specs, size_t count);
+
+/* Prefix-aware typed accessors.  Return the same status codes as the
+ * non-prefixed calls. */
+const char *xenus_cfg_channel_get(const xenus_config_manager_t *m,
+                                  const char *channel, const char *key);
+int xenus_cfg_channel_get_string(const xenus_config_manager_t *m,
+                                 const char *channel, const char *key,
+                                 char *out, size_t out_size);
+int xenus_cfg_channel_get_int(const xenus_config_manager_t *m,
+                              const char *channel, const char *key, int *out);
+int xenus_cfg_channel_get_bool(const xenus_config_manager_t *m,
+                               const char *channel, const char *key,
+                               int *out);
+int xenus_cfg_channel_set_string(xenus_config_manager_t *m,
+                                 const char *channel, const char *key,
+                                 const char *value);
+int xenus_cfg_channel_set_int(xenus_config_manager_t *m, const char *channel,
+                              const char *key, int value);
+int xenus_cfg_channel_set_bool(xenus_config_manager_t *m, const char *channel,
+                               const char *key, int value);
+int xenus_cfg_channel_reset_user(xenus_config_manager_t *m,
+                                 const char *channel, const char *key);
+
+/*
+ * Change notifications use the existing App API event queue: a successful
+ * set/reset (and a reload that changes an effective value) posts one
+ * XENUS_EVENT_CONFIG_CHANGED event whose text is "channel.key=value".
+ * No callback, thread or daemon is introduced.
+ */
+void xenus_cfg_set_notify(xenus_config_manager_t *m, int enabled);
 
 #ifdef __cplusplus
 }

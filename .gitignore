@@ -15,6 +15,9 @@ tests/bios_test
 tests/config_manager_test
 tests/memory_safety_test
 tests/runner_test
+tests/cache_test
+tests/cache_equiv_test
+tests/cache_bench
 
 # local session transcripts / AI tooling config - never committed
 session-*.md

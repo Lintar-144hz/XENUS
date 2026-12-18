@@ -1,0 +1,1 @@
+{"nodes": [{"id": "pkg_xenus_ucore", "label": "xenus-ucore", "file_type": "code", "type": "package", "ecosystem": "cargo", "source_file": "rust/ucore/Cargo.toml", "source_location": "L1", "version": "1.0.0"}], "edges": []}

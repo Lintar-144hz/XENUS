@@ -3,6 +3,7 @@
  */
 #include "xenus.h"
 #include "motion.h"
+#include <xenus/session.h>
 
 #include <xenus/runner.h>
 #include <xenus/security.h>
@@ -66,51 +67,15 @@ typedef struct {
 static SlideAnim menu_slide;
 static SlideAnim cmd_slide;
 
-static void slide_step(void *ctx, float t)
-{
-    SlideAnim *a = ctx;
-
-    if (a->win == None)
-        return;
-    XMoveWindow(sc.dpy, a->win,
-                motion_lerp(a->x0, a->x1, t),
-                motion_lerp(a->y0, a->y1, t));
-}
-
-static void menu_slide_done(void *ctx)
-{
-    SlideAnim *a = ctx;
-
-    if (a->win != None)
-        XUnmapWindow(sc.dpy, a->win);
-}
-
-static void cmd_slide_done(void *ctx)
-{
-    SlideAnim *a = ctx;
-
-    if (a->win != None)
-        XUnmapWindow(sc.dpy, a->win);
-}
-
-/* slide a popup into place from a few pixels away (direction aware) */
+/* Place a popup at its final position immediately.  Sliding it in only
+   delays the first usable frame and costs motion ticks on the event loop. */
 static void popup_slide_in(SlideAnim *a, Window win, int x, int y, int dy)
 {
+    (void)dy;
     motion_cancel(MOTION_CH_MENU, a, 0);
     if (win == None)
         return;
-    if (!cfg.animations) {
-        XMoveWindow(sc.dpy, win, x, y);
-        return;
-    }
-    a->win = win;
-    a->x0 = x;
-    a->x1 = x;
-    a->y0 = y + dy;
-    a->y1 = y;
-    XMoveWindow(sc.dpy, win, a->x0, a->y0);
-    motion_start(MOTION_CH_MENU, a, 120, MOTION_EASE_OUT, slide_step,
-                 NULL, a);
+    XMoveWindow(sc.dpy, win, x, y);
 }
 
 static void menu_geometry(void);
@@ -592,19 +557,8 @@ void menu_hide(void)
     XUngrabKeyboard(sc.dpy, CurrentTime);
     XUngrabPointer(sc.dpy, CurrentTime);
     if (sc.menu != None) {
-        if (cfg.animations) {
-            menu_slide.win = sc.menu;
-            menu_slide.x0 = menu_mx;
-            menu_slide.x1 = menu_mx;
-            menu_slide.y0 = menu_my;
-            menu_slide.y1 = menu_my + (menu_dock_anchor ? 14 : -12);
-            motion_cancel(MOTION_CH_MENU, &menu_slide, 0);
-            motion_start(MOTION_CH_MENU, &menu_slide, 110, MOTION_EASE_IN,
-                         slide_step, menu_slide_done, &menu_slide);
-        } else {
-            motion_cancel(MOTION_CH_MENU, &menu_slide, 0);
-            XUnmapWindow(sc.dpy, sc.menu);
-        }
+        motion_cancel(MOTION_CH_MENU, &menu_slide, 0);
+        XUnmapWindow(sc.dpy, sc.menu);
     }
     XFlush(sc.dpy);
 }
@@ -884,7 +838,7 @@ static void menu_activate(int index)
         else if (strcmp(e.cmd, "@system") == 0)
             system_center_toggle();
         else if (strcmp(e.cmd, "@logout") == 0)
-            sc.running = 0;
+            session_logout_dialog_show();
         else if (strcmp(e.cmd, "@wm-desktop") == 0)
             show_desktop_toggle();
         else if (strcmp(e.cmd, "@wm-hide") == 0)
@@ -1154,19 +1108,8 @@ void cmd_hide(void)
     cmd_open = 0;
     XUngrabKeyboard(sc.dpy, CurrentTime);
     if (sc.cmd != None) {
-        if (cfg.animations) {
-            cmd_slide.win = sc.cmd;
-            cmd_slide.x0 = cmd_x;
-            cmd_slide.x1 = cmd_x;
-            cmd_slide.y0 = cmd_y;
-            cmd_slide.y1 = cmd_y - 12;
-            motion_cancel(MOTION_CH_MENU, &cmd_slide, 0);
-            motion_start(MOTION_CH_MENU, &cmd_slide, 110, MOTION_EASE_IN,
-                         slide_step, cmd_slide_done, &cmd_slide);
-        } else {
-            motion_cancel(MOTION_CH_MENU, &cmd_slide, 0);
-            XUnmapWindow(sc.dpy, sc.cmd);
-        }
+        motion_cancel(MOTION_CH_MENU, &cmd_slide, 0);
+        XUnmapWindow(sc.dpy, sc.cmd);
     }
     XFlush(sc.dpy);
 }

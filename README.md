@@ -335,7 +335,7 @@ xenus/
 │   ├── settings_prefs.c       Settings ↔ Config Manager bridge
 │   ├── config.c               legacy config parser
 │   ├── config_manager.c       typed, layered, atomic configuration
-│   ├── cache.c                bounded cache registry
+│   ├── cache.c                bounded cache registry (C reference)
 │   ├── auth_screen.c          password / lock screen
 │   ├── apps.c                 program detection, launch helpers, media
 │   ├── msgbox.c               modal message dialogs
@@ -362,6 +362,7 @@ xenus/
 │   ├── bios_test.c            BIOS engine (48 checks)
 │   ├── security_test.c        security boundaries (197 checks)
 │   ├── cache_test.c           cache registry (20 checks)
+│   ├── cache_equiv_test.c     cache engine C↔Rust equivalence (44 steps)
 │   ├── net_test.c             Net API (55 checks)
 │   ├── config_manager_test.c  layered config (366 checks)
 │   ├── install_test.sh        installer (19 checks)

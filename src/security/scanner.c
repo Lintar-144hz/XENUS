@@ -205,6 +205,9 @@ typedef struct {
     char path[XENUS_PATH_MAX];
     off_t size;
     int64_t mtime;
+    int64_t ctime;
+    dev_t dev;
+    ino_t ino;
     xenus_scan_result_t res;
 } cache_entry_t;
 
@@ -895,8 +898,12 @@ static int cache_lookup(const char *path, const struct stat *st,
     for (i = 0; i < XENUS_SCAN_RING; i++) {
         if (!cache[i].used)
             continue;
-        if (strcmp(cache[i].path, path) == 0 && cache[i].size == st->st_size &&
-            cache[i].mtime == (int64_t)st->st_mtime) {
+        if (strcmp(cache[i].path, path) == 0 &&
+            cache[i].dev == st->st_dev &&
+            cache[i].ino == st->st_ino &&
+            cache[i].size == st->st_size &&
+            cache[i].mtime == (int64_t)st->st_mtime &&
+            cache[i].ctime == (int64_t)st->st_ctime) {
             *out = cache[i].res;
             out->flags |= XENUS_SCANFLAG_CACHED;
             return 1;
@@ -943,8 +950,11 @@ static void cache_store(const char *path, const struct stat *st,
         return;
     e->used = 1;
     memcpy(e->path, path, plen + 1);
+    e->dev = st->st_dev;
+    e->ino = st->st_ino;
     e->size = st->st_size;
     e->mtime = (int64_t)st->st_mtime;
+    e->ctime = (int64_t)st->st_ctime;
     e->res = *res;
     e->res.flags &= ~XENUS_SCANFLAG_CACHED;
     cache_next = (cache_next + 1) % XENUS_SCAN_RING;
@@ -1351,7 +1361,13 @@ int xenus_scan_file(const char *path, xenus_scan_result_t *result)
         read_size = ps->st_size;
         /* size from the descriptor we actually read, not from the
            earlier stat: the target may have changed in between */
-        if (fstat(fd, &fd_st) == 0 && S_ISREG(fd_st.st_mode)) {
+        if (fstat(fd, &fd_st) == 0 &&
+            S_ISREG(fd_st.st_mode) &&
+            fd_st.st_dev == ps->st_dev &&
+            fd_st.st_ino == ps->st_ino &&
+            fd_st.st_size == ps->st_size &&
+            fd_st.st_mtime == ps->st_mtime &&
+            fd_st.st_ctime == ps->st_ctime) {
             read_size = fd_st.st_size;
         } else {
             close(fd);

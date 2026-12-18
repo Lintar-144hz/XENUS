@@ -2,6 +2,7 @@
  * XENUS - utility helpers
  */
 #include "xenus.h"
+#include "util_internal.h"
 
 #include <xenus/security.h>
 
@@ -139,14 +140,47 @@ static const char *spawn_xterm_theme(const char *cmd,
         return cmd;
 
     n = snprintf(out, size,
-                 "%.*s -bg '#101010' -fg '#f2f2f2' "
-                 "-cr '#30d158'%s",
+                 "%.*s -bg #101010 -fg #f2f2f2 -cr #30d158%s",
                  (int)(end - cmd), cmd, end);
 
     if (n < 0 || (size_t)n >= size)
         return cmd;
 
     return out;
+}
+
+/*
+ * Split a plain command line into argv.  Returns 0 when the line needs a
+ * shell (quoting, redirection, globbing, expansion, assignments), so the
+ * caller can fall back to /bin/sh -c.  Direct exec skips one process and one
+ * shell startup on every launch, which is what the device actually pays for.
+ */
+int xenus__spawn_split_simple(char *buf, char **argv, int max)
+{
+    /* '#' is deliberately absent: it is only a shell comment at the start of
+       a word, and the xterm theme passes "#101010"-style colours as plain
+       argv.  Treating it as shell syntax silently swallowed the value. */
+    static const char meta[] = "|&;<>()$`\\\"'*?[]{}~!\n=";
+    char *p = buf;
+    int n = 0;
+
+    if (strpbrk(buf, meta))
+        return 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        if (n >= max - 1)
+            return 0;
+        argv[n++] = p;
+        while (*p && *p != ' ' && *p != '\t')
+            p++;
+        if (*p)
+            *p++ = '\0';
+    }
+    argv[n] = NULL;
+    return n;
 }
 
 /*
@@ -160,6 +194,7 @@ static const char *spawn_xterm_theme(const char *cmd,
  * never lets the run continue silently - denied runs are audited too.
  */
 void spawn(const char *cmd)
+
 {
     char themed_cmd[4096];
     const char *run_cmd;
@@ -257,6 +292,19 @@ void spawn(const char *cmd)
             dup2(fd, STDERR_FILENO);
             if (fd > STDERR_FILENO)
                 close(fd);
+        }
+    }
+    {
+        char plain[4096];
+        char *argv[64];
+        size_t len = strlen(run_cmd);
+
+        if (len < sizeof(plain)) {
+            memcpy(plain, run_cmd, len + 1);
+            if (xenus__spawn_split_simple(plain, argv, 64)) {
+                execvp(argv[0], argv);
+                _exit(127);
+            }
         }
     }
     execl("/bin/sh", "sh", "-c", run_cmd, (char *)NULL);

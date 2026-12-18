@@ -20,6 +20,7 @@ const MANIFEST_NAME: &str = ".install-manifest";
 const README_DOCS: &[&str] = &[
     "README.md",
     "LICENSE",
+    "docs/INSTALL.md",
     "docs/RUNNER.md",
     "docs/XFCE_REFERENCE.md",
     "docs/UCORE.md",
@@ -79,10 +80,12 @@ impl Default for Options {
 fn usage() {
     println!(
         "XENUS Native Installation Manager {VERSION}\n\
-         usage: xenus-installer <install|uninstall|status> [options]\n\n\
+         usage: xenus-installer <install|uninstall|status|verify|repair> [options]\n\n\
          install      install XENUS and write a safe uninstall manifest\n\
          uninstall    remove only files recorded in the manifest\n\
-         status       show the installed manifest\n\n\
+         status       show the installed manifest\n\
+         verify       check recorded files for missing or modified content\n\
+         repair       re-copy owned files from the source tree\n\n\
          options:\n\
            --source DIR       source/build tree (default: .)\n\
            --prefix DIR       install prefix (default: /usr)\n\
@@ -633,6 +636,31 @@ fn build_items(opts: &Options, layout: &Layout) -> Result<Vec<Item>> {
         true,
     );
 
+    /* Desktop integration: a POSIX X session entry and a manual page.  Both
+     * live at conventional locations derived from PREFIX, so display
+     * managers and `man` discover XENUS without extra configuration. */
+    push_item(
+        &mut items,
+        source.join("packaging/xenus-session"),
+        layout.bindir.join("xenus-session"),
+        0o755,
+        true,
+    );
+    push_item(
+        &mut items,
+        source.join("packaging/xenus.desktop"),
+        layout.prefix.join("share/xsessions/xenus.desktop"),
+        0o644,
+        true,
+    );
+    push_item(
+        &mut items,
+        source.join("docs/xenus.1"),
+        layout.prefix.join("share/man/man1/xenus.1"),
+        0o644,
+        false,
+    );
+
     for doc in README_DOCS {
         let name = Path::new(doc)
             .file_name()
@@ -903,6 +931,115 @@ fn cmd_uninstall(opts: &Options) -> Result<()> {
     Ok(())
 }
 
+fn load_manifest_for_layout(layout: &Layout) -> Result<Manifest> {
+    let manifest_path = layout.resolve(&layout.manifest_logical());
+    if !manifest_path.exists() {
+        return fail(format!(
+            "no XENUS install manifest at {}; nothing to check",
+            manifest_path.display()
+        ));
+    }
+    let manifest = read_manifest(&manifest_path)?;
+    if manifest.prefix != layout.prefix
+        || manifest.bindir != layout.bindir
+        || manifest.libdir != layout.libdir
+        || manifest.includedir != layout.includedir
+        || manifest.sharedir != layout.sharedir
+    {
+        return fail(
+            "manifest layout does not match --prefix/--bindir/--libdir/--includedir/--sharedir",
+        );
+    }
+    Ok(manifest)
+}
+
+fn cmd_verify(opts: &Options) -> Result<()> {
+    let layout = Layout::from_options(opts)?;
+    let manifest = load_manifest_for_layout(&layout)?;
+    let roots = layout.roots();
+    let mut issues = 0usize;
+
+    println!("Verifying XENUS under {}", manifest.prefix.display());
+    for file in &manifest.files {
+        validate_manifest_entry(&file.logical, &roots)?;
+        let destination = layout.resolve(&file.logical);
+        let meta = match fs::symlink_metadata(&destination) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                println!("  missing  {}", file.logical.display());
+                issues += 1;
+                continue;
+            }
+            Err(e) => {
+                return fail(format!(
+                    "cannot inspect {}: {e}",
+                    destination.display()
+                ))
+            }
+        };
+        if !meta.file_type().is_file() {
+            println!("  not a regular file  {}", file.logical.display());
+            issues += 1;
+            continue;
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != file.mode {
+            println!(
+                "  wrong mode {:04o} (expected {:04o})  {}",
+                mode,
+                file.mode,
+                file.logical.display()
+            );
+            issues += 1;
+        }
+        match fnv_file(&destination) {
+            Ok((size, hash)) => {
+                if size != file.size || hash != file.hash {
+                    println!("  modified  {}", file.logical.display());
+                    issues += 1;
+                }
+            }
+            Err(e) => {
+                println!("  unreadable  {} ({e})", file.logical.display());
+                issues += 1;
+            }
+        }
+    }
+
+    if issues > 0 {
+        println!(
+            "Verification found {issues} issue(s). Run `xenus-installer repair` to restore owned files."
+        );
+        return fail("verification failed");
+    }
+    println!(
+        "Verified {} file(s); all recorded content is intact.",
+        manifest.files.len()
+    );
+    Ok(())
+}
+
+fn cmd_repair(opts: &Options) -> Result<()> {
+    let layout = Layout::from_options(opts)?;
+    let manifest = load_manifest_for_layout(&layout)?;
+
+    println!(
+        "Repairing {} recorded file(s) under {}",
+        manifest.files.len(),
+        manifest.prefix.display()
+    );
+    if opts.dry_run {
+        let items = build_items(opts, &layout)?;
+        for item in &items {
+            if item.source.exists() || item.required {
+                print_item(&item.logical, item.mode);
+            }
+        }
+        return Ok(());
+    }
+    cmd_install(opts)
+}
+
 fn cmd_status(opts: &Options) -> Result<()> {
     let layout = Layout::from_options(opts)?;
     let manifest_path = layout.resolve(&layout.manifest_logical());
@@ -938,6 +1075,8 @@ fn run() -> Result<()> {
         "install" => cmd_install(&opts),
         "uninstall" => cmd_uninstall(&opts),
         "status" => cmd_status(&opts),
+        "verify" => cmd_verify(&opts),
+        "repair" => cmd_repair(&opts),
         other => fail(format!("unknown command: {other}")),
     }
 }

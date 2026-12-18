@@ -1,6 +1,9 @@
 #include "xenus.h"
 
+#include <xenus/panel_modules.h>
+#include <xenus/status.h>
 #include <xenus/security.h>
+#include <xenus/tray.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -30,8 +33,10 @@ static int open_kind = -1;
 static char clock_str[128];
 static char cur_app[NAME_MAX_LEN];
 static int clock_has_seconds;
-static int clock_w, tray_w;
+static int clock_w, tray_w, real_tray_w;
 static int tray_draw, clock_draw;
+static int ws_x = -1, ws_w;
+static int tray_x_pos = -1, clock_x_pos = -1;
 static int bar_h;
 
 int menubar_h(void)
@@ -191,6 +196,7 @@ void panel_create(void)
     XStoreName(sc.dpy, sc.panel, "xenus-menubar");
     clock_has_seconds = strchr(cfg.clock_format, 'S') != NULL;
     format_now(clock_str, sizeof(clock_str), cfg.clock_format);
+    panel_modules_init();
 
     dock_create();
 
@@ -241,11 +247,13 @@ void panel_update(void)
 
     bar_h = menubar_h();
     clock_str[0] = '\0';
-    if (cfg.show_clock)
+    if (cfg.show_clock && panel_modules_visible(PANEL_MOD_CLOCK))
         format_now(clock_str, sizeof(clock_str), cfg.clock_format);
 
-    clock_w = cfg.show_clock && clock_str[0] ? text_width(clock_str) + 18 : 0;
-    tray_w = cfg.show_tray ? TRAY_ICON_W * 6 : 0;
+    clock_w = clock_str[0] ? text_width(clock_str) + 18 : 0;
+    tray_w = (cfg.show_tray && panel_modules_visible(PANEL_MOD_TRAY))
+                 ? TRAY_ICON_W * 6
+                 : 0;
 
     tray_draw = tray_w > 0 &&
                 sc.sw - clock_w - tray_w - 16 - 260 >= 8;
@@ -254,14 +262,29 @@ void panel_update(void)
     if (!clock_draw)
         tray_draw = 0;
 
+    /* Real XEmbed tray icons take precedence over decorative status glyphs
+     * on narrow screens.  The protocol host itself is placed below. */
+    real_tray_w = tray_width();
+    if (real_tray_w > 0 &&
+        sc.sw - clock_w - tray_w - real_tray_w - 24 - 260 < 8) {
+        tray_w = 0;
+        tray_draw = 0;
+    }
+    ws_w = 0;
+    if (panel_modules_visible(PANEL_MOD_WORKSPACE_SWITCHER) &&
+        workspace_count() > 1)
+        ws_w = workspace_count() * 15 + 8;
+
     bar_paint_bg();
 
     {
         const char *labels[MB_COUNT];
         const char *app = display_app_name();
         int w;
-        int right_limit = sc.sw - 16 - (tray_draw ? tray_w : 0) -
-                          (clock_draw ? clock_w + 10 : 0);
+        int right_extra = (real_tray_w > 0 ? real_tray_w + 4 : 0) +
+                          (tray_draw ? tray_w : 0) +
+                          (clock_draw ? clock_w + 10 : 0) + ws_w;
+        int right_limit = sc.sw - 16 - right_extra;
 
         labels[MB_LOGO] = NULL;
         labels[MB_APP] = app;
@@ -271,6 +294,18 @@ void panel_update(void)
 
         x = 8;
         for (i = 0; i < MB_COUNT; i++) {
+            if (i == MB_LOGO &&
+                !panel_modules_visible(PANEL_MOD_LAUNCHER)) {
+                items[i].x = x;
+                items[i].w = 0;
+                continue;
+            }
+            if (i == MB_APP &&
+                !panel_modules_visible(PANEL_MOD_WINDOW_BUTTONS)) {
+                items[i].x = x;
+                items[i].w = 0;
+                continue;
+            }
             if (i == MB_LOGO)
                 w = BAR_MARK_W;
             else if (i == MB_APP)
@@ -305,33 +340,124 @@ void panel_update(void)
     {
         int rx = sc.sw - 10;
         int cy = bar_h / 2;
+        int gap = 4;
+        int ids[3] = { PANEL_MOD_CLOCK, PANEL_MOD_TRAY,
+                       PANEL_MOD_WORKSPACE_SWITCHER };
+        int widths[3] = { clock_draw ? clock_w : 0,
+                          tray_draw ? tray_w : 0, ws_w };
+        int used[3] = { 0, 0, 0 };
+        int pass, k;
+        int min_x = items[MB_HELP].x + items[MB_HELP].w + 8;
+
+        clock_x_pos = tray_x_pos = ws_x = -1;
+        /* Lay out right-side modules right-to-left in configured order. */
+        for (pass = 0; pass < 3; pass++) {
+            int best = -1, best_order = -1;
+
+            for (k = 0; k < 3; k++) {
+                int ord;
+
+                if (used[k] || widths[k] <= 0 ||
+                    !panel_modules_visible(ids[k]))
+                    continue;
+                ord = panel_modules_order(ids[k]);
+                if (ord > best_order) {
+                    best_order = ord;
+                    best = k;
+                }
+            }
+            if (best < 0)
+                break;
+            used[best] = 1;
+            {
+                int px = rx - widths[best];
+
+                if (px < min_x)
+                    px = min_x;
+                if (ids[best] == PANEL_MOD_CLOCK)
+                    clock_x_pos = px;
+                else if (ids[best] == PANEL_MOD_TRAY)
+                    tray_x_pos = px;
+                else
+                    ws_x = px;
+                rx = px - gap;
+            }
+        }
+
+        {
+            int base = (tray_x_pos >= 0) ? tray_x_pos : rx;
+            int host_x = base - (real_tray_w > 0 ? real_tray_w + gap : 0);
+
+            if (host_x < min_x)
+                host_x = min_x;
+            tray_layout(real_tray_w > 0 ? host_x : 0, 3, real_tray_w,
+                        bar_h - 6);
+        }
 
         bl = (bar_h + sc.font_ascent - sc.font_descent) / 2;
 
-        if (clock_draw && clock_str[0]) {
-            int cx = rx - clock_w + (clock_w - text_width(clock_str)) / 2;
+        if (clock_draw && clock_str[0] && clock_x_pos >= 0) {
+            int cx = clock_x_pos + (clock_w - text_width(clock_str)) / 2;
 
             draw_text(sc.panel, cx, bl, cfg.col_panel_fg, clock_str);
         }
 
-        if (tray_draw) {
-            int tx = (clock_draw ? rx - clock_w - 8 : rx) - tray_w;
+        if (ws_w > 0 && ws_x >= 0) {
+            int n = workspace_count();
 
-            if (tx < items[MB_HELP].x + items[MB_HELP].w + 8)
-                tx = items[MB_HELP].x + items[MB_HELP].w + 8;
+            for (i = 0; i < n; i++) {
+                int px = ws_x + 4 + i * 15;
+                int active = i == workspace_current();
+
+                ui_round_fill(sc.panel, px, cy - 4, 10, 8, 3,
+                              active ? ui_accent()
+                                     : ui_mix(cfg.col_panel_bg, 0xffffffUL,
+                                              18));
+            }
+        }
+
+        if (tray_draw && tray_x_pos >= 0) {
+            const xenus_status_info_t *live = status_snapshot();
+            int hw_ok = live && live->hw_valid;
+            int hw_wifi = hw_ok &&
+                live->hw.wifi == XENUS_HW_AVAILABLE;
+            int hw_vol = hw_ok &&
+                live->hw.volume == XENUS_HW_AVAILABLE;
+            int hw_bat = hw_ok &&
+                live->hw.battery == XENUS_HW_AVAILABLE;
+            int tx = tray_x_pos;
+
             for (i = 0; i < 6; i++) {
                 if (hover_tray == i)
                     ui_round_fill(sc.panel, tx + 1, 3, TRAY_ICON_W - 2,
                                   bar_h - 6, 5,
                                   ui_mix(cfg.col_panel_bg, 0xffffffUL, 12));
-                if (i == 0)
-                    ui_draw_wifi(sc.panel, tx + 5, cy, cfg.col_panel_fg);
-                else if (i == 1)
-                    ui_draw_volume(sc.panel, tx + 5, cy, cfg.col_panel_fg);
-                else if (i == 2)
-                    ui_draw_battery(sc.panel, tx + 5, cy, cfg.col_panel_fg,
+                if (i == 0) {
+                    unsigned long fg = cfg.col_panel_fg;
+
+                    if (!hw_wifi)
+                        fg = ui_dim(cfg.col_panel_fg, cfg.col_panel_bg);
+                    else if (live->hw.wifi_on)
+                        fg = ui_accent();
+                    ui_draw_wifi(sc.panel, tx + 5, cy, fg);
+                } else if (i == 1) {
+                    unsigned long fg = cfg.col_panel_fg;
+
+                    if (!hw_vol || live->hw.muted)
+                        fg = ui_dim(cfg.col_panel_fg, cfg.col_panel_bg);
+                    ui_draw_volume(sc.panel, tx + 5, cy, fg);
+                } else if (i == 2) {
+                    unsigned long fg = cfg.col_panel_fg;
+
+                    if (!hw_bat)
+                        fg = ui_dim(cfg.col_panel_fg, cfg.col_panel_bg);
+                    else if (live->hw.battery_percent < 15)
+                        fg = ui_red();
+                    else if (live->hw.battery_percent < 30)
+                        fg = ui_yellow();
+                    ui_draw_battery(sc.panel, tx + 5, cy, fg,
                                     cfg.col_panel_bg);
-                else if (i == 3)
+                } else if (i == 3)
                     ui_draw_sliders(sc.panel, tx + 12, cy, 14,
                                     control_center_open() ? ui_accent()
                                                           : cfg.col_panel_fg);
@@ -396,25 +522,28 @@ int panel_button_press(XButtonEvent *ev)
         }
     }
 
-    if (tray_draw) {
-        int tx = (clock_draw ? sc.sw - 10 - clock_w - 8 : sc.sw - 10) -
-                 tray_w;
+    if (ws_w > 0 && ws_x >= 0 && ev->x >= ws_x && ev->x < ws_x + ws_w) {
+        int idx = (ev->x - ws_x - 4) / 15;
 
-        if (tx < items[MB_HELP].x + items[MB_HELP].w + 8)
-            tx = items[MB_HELP].x + items[MB_HELP].w + 8;
-        if (ev->x >= tx && ev->x < tx + tray_w) {
-            int icon = (ev->x - tx) / TRAY_ICON_W;
+        if (idx >= 0 && idx < workspace_count())
+            workspace_switch(idx);
+        panel_update();
+        return 1;
+    }
 
-            if (icon <= 2)
-                control_center_toggle();
-            else if (icon == 3)
-                control_center_toggle();
-            else if (icon == 4)
-                notification_center_toggle();
-            else if (icon == 5)
-                security_gui_toggle();
-            return 1;
-        }
+    if (tray_draw && tray_x_pos >= 0 && ev->x >= tray_x_pos &&
+        ev->x < tray_x_pos + tray_w) {
+        int icon = (ev->x - tray_x_pos) / TRAY_ICON_W;
+
+        if (icon <= 2)
+            control_center_toggle();
+        else if (icon == 3)
+            control_center_toggle();
+        else if (icon == 4)
+            notification_center_toggle();
+        else if (icon == 5)
+            security_gui_toggle();
+        return 1;
     }
     return 1;
 }
@@ -429,15 +558,10 @@ void panel_motion(XMotionEvent *ev)
             break;
         }
     }
-    if (tray_draw) {
-        int tx = (clock_draw ? sc.sw - 10 - clock_w - 8 : sc.sw - 10) -
-                 tray_w;
-
-        if (tx < items[MB_HELP].x + items[MB_HELP].w + 8)
-            tx = items[MB_HELP].x + items[MB_HELP].w + 8;
+    if (tray_draw && tray_x_pos >= 0) {
         for (i = 0; i < 6; i++) {
-            if (ev->x >= tx + i * TRAY_ICON_W &&
-                ev->x < tx + (i + 1) * TRAY_ICON_W)
+            if (ev->x >= tray_x_pos + i * TRAY_ICON_W &&
+                ev->x < tray_x_pos + (i + 1) * TRAY_ICON_W)
                 tch = i;
         }
     }
@@ -452,8 +576,29 @@ void panel_motion(XMotionEvent *ev)
 void panel_tick(void)
 {
     char now[128];
+    static int last_wifi = -2, last_bat = -2, last_muted = -2, last_valid = -2;
+    const xenus_status_info_t *live;
+    int valid, wifi, bat, muted;
 
-    if (!sc.panel || !cfg.show_clock)
+    if (!sc.panel)
+        return;
+
+    live = status_snapshot();
+    valid = live->hw_valid;
+    wifi = valid ? (live->hw.wifi_on ? 1 : 0) : -1;
+    muted = valid ? (live->hw.muted ? 1 : 0) : -1;
+    bat = valid && live->hw.battery == XENUS_HW_AVAILABLE
+              ? live->hw.battery_percent : -1;
+    if (valid != last_valid || wifi != last_wifi || bat != last_bat ||
+        muted != last_muted) {
+        last_valid = valid;
+        last_wifi = wifi;
+        last_bat = bat;
+        last_muted = muted;
+        panel_update();
+    }
+
+    if (!cfg.show_clock)
         return;
     format_now(now, sizeof(now), cfg.clock_format);
     if (strcmp(now, clock_str) != 0)
@@ -466,8 +611,10 @@ int panel_timeout_ms(void)
     struct tm tm;
     int ms;
 
-    if (!cfg.show_clock)
-        return -1;
+    if (!cfg.show_clock) {
+        /* Live status still needs a bounded wakeup when the tray is up. */
+        return cfg.show_tray ? 5000 : -1;
+    }
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
         return 1000;
     localtime_r(&ts.tv_sec, &tm);
@@ -477,5 +624,7 @@ int panel_timeout_ms(void)
         ms = (60 - tm.tm_sec) * 1000 - (int)(ts.tv_nsec / 1000000);
     if (ms <= 0)
         ms = 50;
+    if (cfg.show_tray && ms > 5000)
+        ms = 5000;
     return ms;
 }

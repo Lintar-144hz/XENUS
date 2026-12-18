@@ -14,12 +14,16 @@
 
 mod api_event;
 mod apps;
+mod cache;
+mod config_manager;
+mod dns;
 mod events;
 mod ffi;
 mod hardware;
 mod lifecycle;
 mod log;
 mod modules;
+mod plugins;
 mod process;
 mod runner;
 mod safe;
@@ -27,3 +31,4 @@ mod state;
 mod system;
 mod types;
 mod util;
+mod wallpaper;

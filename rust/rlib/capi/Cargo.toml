@@ -1,0 +1,23 @@
+[package]
+name = "xenus-rlib-capi"
+version = "0.1.0"
+edition = "2021"
+description = "Stable C ABI for XENUS Rlib"
+license = "MIT"
+
+[lib]
+name = "xenus_rlib_capi"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+xenus-rlib = { path = ".." }
+
+# Match UCore's release profile: static C executables link both Rust
+# staticlibs, so panic unwinding and unreferenced std sections are omitted.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

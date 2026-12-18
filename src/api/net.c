@@ -1,5 +1,7 @@
 #include <xenus/net.h>
 
+#include "net_dns.h"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -338,157 +340,6 @@ static uint16_t dns_next_id(void)
                       ((unsigned int)getpid() << 3) ^ g_id_counter);
 }
 
-static int dns_build_query(const char *host, uint16_t qtype,
-                           unsigned char *buf, size_t cap, size_t *out_len,
-                           uint16_t *out_id)
-{
-    size_t len = strlen(host);
-    size_t pos = 12;
-    const char *p = host;
-    uint16_t id = dns_next_id();
-
-    if (len == 0 || len > XENUS_NET_HOST_MAX)
-        return XENUS_NET_ERR_ARG;
-    if (host[len - 1] == '.')
-        len--;
-    if (len == 0 || len > XENUS_NET_HOST_MAX)
-        return XENUS_NET_ERR_ARG;
-    if (cap < 12 + len + 6)
-        return XENUS_NET_ERR_ARG;
-    memset(buf, 0, cap);
-    write_u16(buf, id);
-    write_u16(buf + 2, 0x0100);
-    write_u16(buf + 4, 1);
-    while ((size_t)(p - host) < len) {
-        const char *dot = memchr(p, '.', len - (size_t)(p - host));
-        size_t label = dot != NULL ? (size_t)(dot - p)
-                                   : len - (size_t)(p - host);
-
-        if (label == 0 || label > 63)
-            return XENUS_NET_ERR_ARG;
-        if (pos + 1 + label >= cap)
-            return XENUS_NET_ERR_ARG;
-        buf[pos++] = (unsigned char)label;
-        memcpy(buf + pos, p, label);
-        pos += label;
-        if (dot == NULL)
-            break;
-        p = dot + 1;
-    }
-    buf[pos++] = 0;
-    if (pos + 4 > cap)
-        return XENUS_NET_ERR_ARG;
-    write_u16(buf + pos, qtype);
-    pos += 2;
-    write_u16(buf + pos, DNS_CLASS_IN);
-    pos += 2;
-    *out_len = pos;
-    *out_id = id;
-    return 0;
-}
-
-static int dns_skip_name(const unsigned char *p, size_t len, size_t *pos)
-{
-    size_t i = *pos;
-    int labels = 0;
-
-    while (i < len) {
-        unsigned char c = p[i];
-
-        if ((c & 0xc0) == 0xc0) {
-            if (i + 1 >= len)
-                return -1;
-            *pos = i + 2;
-            return 0;
-        }
-        if ((c & 0xc0) != 0)
-            return -1;
-        if (c == 0) {
-            *pos = i + 1;
-            return 0;
-        }
-        if (i + 1 + c > len)
-            return -1;
-        i += 1 + c;
-        if (++labels > 128)
-            return -1;
-    }
-    return -1;
-}
-
-static int dns_parse_response(const unsigned char *p, size_t len,
-                              uint16_t want_id, xenus_net_addr_t *out,
-                              size_t out_capacity, int *truncated)
-{
-    uint16_t flags, qd, an;
-    size_t pos = 12;
-    size_t count = 0;
-    unsigned int i;
-    int rcode;
-
-    if (len < 12)
-        return XENUS_NET_ERR_RESOLVE;
-    if (read_u16(p) != want_id)
-        return XENUS_NET_ERR_RESOLVE;
-    flags = read_u16(p + 2);
-    if ((flags & 0x8000) == 0)
-        return XENUS_NET_ERR_RESOLVE;
-    if ((flags & 0x0200) != 0) {
-        if (truncated != NULL)
-            *truncated = 1;
-        return 0;
-    }
-    rcode = flags & 0x000f;
-    if (rcode == DNS_RCODE_NXDOMAIN)
-        return 0;
-    if (rcode != 0)
-        return XENUS_NET_ERR_RESOLVE;
-    qd = read_u16(p + 4);
-    an = read_u16(p + 6);
-    for (i = 0; i < qd; i++) {
-        if (dns_skip_name(p, len, &pos) != 0 || pos + 4 > len)
-            return XENUS_NET_ERR_RESOLVE;
-        pos += 4;
-    }
-    for (i = 0; i < an; i++) {
-        uint16_t type, class_id, rdlen;
-
-        if (dns_skip_name(p, len, &pos) != 0 || pos + 10 > len)
-            return XENUS_NET_ERR_RESOLVE;
-        type = read_u16(p + pos);
-        class_id = read_u16(p + pos + 2);
-        rdlen = read_u16(p + pos + 8);
-        pos += 10;
-        if (pos + rdlen > len)
-            return XENUS_NET_ERR_RESOLVE;
-        if (class_id == DNS_CLASS_IN && count < out_capacity) {
-            if (type == DNS_A && rdlen == 4) {
-                struct in_addr v4;
-
-                memset(&out[count], 0, sizeof(out[count]));
-                out[count].family = XENUS_NET_IPV4;
-                memcpy(out[count].bytes, p + pos, 4);
-                memcpy(&v4, p + pos, 4);
-                if (inet_ntop(AF_INET, &v4, out[count].text,
-                              sizeof(out[count].text)) != NULL)
-                    count++;
-            } else if (type == DNS_AAAA && rdlen == 16) {
-                struct in6_addr v6;
-
-                memset(&out[count], 0, sizeof(out[count]));
-                out[count].family = XENUS_NET_IPV6;
-                memcpy(out[count].bytes, p + pos, 16);
-                memcpy(&v6, p + pos, 16);
-                if (inet_ntop(AF_INET6, &v6, out[count].text,
-                              sizeof(out[count].text)) != NULL)
-                    count++;
-            }
-        }
-        pos += rdlen;
-    }
-    return (int)count;
-}
-
 static int dns_send_udp(const xenus_net_addr_t *ns, const unsigned char *query,
                         size_t query_len, unsigned char *response,
                         size_t response_cap, int timeout_ms)
@@ -674,8 +525,9 @@ static int dns_query_type(const char *host, uint16_t type, int timeout_ms,
     int attempt;
     int i;
 
-    rc = dns_build_query(host, type, query, sizeof(query), &query_len,
-                         &query_id);
+    query_id = dns_next_id();
+    rc = xenus_dns_build_query(host, type, query_id, query, sizeof(query),
+                               &query_len);
     if (rc != 0)
         return rc;
     for (i = 0; i < g_cfg.nameserver_count; i++) {
@@ -689,14 +541,14 @@ static int dns_query_type(const char *host, uint16_t type, int timeout_ms,
                                  sizeof(response), timeout_ms);
 
             if (n > 0) {
-                int count = dns_parse_response(response, (size_t)n, query_id,
+                int count = xenus_dns_parse_response(response, (size_t)n, query_id,
                                                out, out_capacity, &truncated);
 
                 if (truncated) {
                     n = dns_send_tcp(&ns, query, query_len, response,
                                      sizeof(response), timeout_ms);
                     if (n > 0)
-                        count = dns_parse_response(response, (size_t)n,
+                        count = xenus_dns_parse_response(response, (size_t)n,
                                                    query_id, out,
                                                    out_capacity, NULL);
                 }

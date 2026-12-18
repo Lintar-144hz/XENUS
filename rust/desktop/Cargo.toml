@@ -1,0 +1,25 @@
+[package]
+name = "xenus-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Rust-first XENUS desktop services: channels, session, tray, clipboard, notifications, wallpaper and filesystem operations"
+license = "MIT"
+publish = false
+
+[lib]
+name = "xenus_desktop"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+# No external crates: the desktop layer must build offline and stay light.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

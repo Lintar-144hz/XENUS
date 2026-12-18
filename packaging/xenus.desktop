@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=XENUS
+Comment=Solo Coding Desktop Environment
+Exec=xenus-session
+TryExec=xenus-session
+Terminal=false
+NoDisplay=false

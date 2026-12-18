@@ -15,19 +15,16 @@ fn read_u64_file(path: &Path) -> Option<u64> {
     parse_u64(&buf[..cstr_len(&buf)]).0
 }
 
-fn probe_wifi(hw: &mut Hardware) {
+fn wifi_sysfs(hw: &mut Hardware) -> bool {
     hw.wifi = HW_UNAVAILABLE;
     hw.wifi_iface = [0; 32];
     hw.wifi_ssid = [0; 64];
-    hw.wifi_controllable = 0;
 
-    let mut found = false;
     if let Some(mut d) = DirIter::open("/sys/class/net") {
         let mut name = [0u8; 256];
         while d.next_name(&mut name) {
             let n = &name[..cstr_len(&name)];
             if starts_with(n, b"wlan") || starts_with(n, b"wlp") || starts_with(n, b"wifi") {
-                found = true;
                 copy_cstr(&mut hw.wifi_iface, n);
                 let mut path = Buf::<PATH>::new();
                 path.push_str("/sys/class/net/");
@@ -36,14 +33,26 @@ fn probe_wifi(hw: &mut Hardware) {
                 let mut state = [0u8; 32];
                 read_line(path.as_path(), &mut state);
                 hw.wifi_on = (&state[..cstr_len(&state)] == b"up") as i32;
-                break;
+                hw.wifi = HW_AVAILABLE;
+                return true;
             }
         }
     }
+    false
+}
 
-    if found {
-        hw.wifi = HW_AVAILABLE;
-    } else if cmdline_exists(b"termux-wifi-connectioninfo") {
+fn wifi_controllable() -> i32 {
+    (cmdline_exists(b"termux-wifi-enable")
+        || cmdline_exists(b"/system/bin/cmd")
+        || cmdline_exists(b"nmcli")
+        || cmdline_exists(b"rfkill")) as i32
+}
+
+fn probe_wifi(hw: &mut Hardware) {
+    hw.wifi_controllable = 0;
+    let found = wifi_sysfs(hw);
+
+    if !found && cmdline_exists(b"termux-wifi-connectioninfo") {
         let mut out = [0u8; 512];
         let argv: [&[u8]; 1] = [b"termux-wifi-connectioninfo"];
         if run_capture(&argv, &mut out, CMD_TIMEOUT) == 0 {
@@ -67,19 +76,15 @@ fn probe_wifi(hw: &mut Hardware) {
         }
     }
 
-    hw.wifi_controllable = (cmdline_exists(b"termux-wifi-enable")
-        || cmdline_exists(b"/system/bin/cmd")
-        || cmdline_exists(b"nmcli")
-        || cmdline_exists(b"rfkill")) as i32;
+    hw.wifi_controllable = wifi_controllable();
     if hw.wifi == HW_UNAVAILABLE && hw.wifi_controllable == 0 {
         copy_cstr(&mut hw.detail, b"Wi-Fi interface not exposed to this container");
     }
 }
 
-fn probe_bluetooth(hw: &mut Hardware) {
+fn bluetooth_sysfs(hw: &mut Hardware) -> bool {
     hw.bluetooth = HW_UNAVAILABLE;
     hw.bt_name = [0; 64];
-    hw.bluetooth_controllable = 0;
 
     let mut found = false;
     if let Some(mut d) = DirIter::open("/sys/class/rfkill") {
@@ -120,6 +125,24 @@ fn probe_bluetooth(hw: &mut Hardware) {
         found = true;
         hw.bluetooth_on = 1;
     }
+    if found {
+        let mut name = [0u8; 64];
+        read_line(Path::new("/sys/class/bluetooth/hci0/name"), &mut name);
+        copy_cstr(&mut hw.bt_name, &name[..cstr_len(&name)]);
+        hw.bluetooth = HW_AVAILABLE;
+    }
+    found
+}
+
+fn bluetooth_controllable() -> i32 {
+    (cmdline_exists(b"rfkill")
+        || cmdline_exists(b"/system/bin/cmd")
+        || cmdline_exists(b"bluetoothctl")) as i32
+}
+
+fn probe_bluetooth(hw: &mut Hardware) {
+    hw.bluetooth_controllable = 0;
+    let mut found = bluetooth_sysfs(hw);
     if !found && cmdline_exists(b"/system/bin/cmd") {
         let mut out = [0u8; 256];
         let argv: [&[u8]; 3] = [b"/system/bin/cmd", b"bluetooth_manager", b"get-state"];
@@ -140,14 +163,7 @@ fn probe_bluetooth(hw: &mut Hardware) {
     if found {
         hw.bluetooth = HW_AVAILABLE;
     }
-    if is_dir("/sys/class/bluetooth") {
-        let mut name = [0u8; 64];
-        read_line(Path::new("/sys/class/bluetooth/hci0/name"), &mut name);
-        copy_cstr(&mut hw.bt_name, &name[..cstr_len(&name)]);
-    }
-    hw.bluetooth_controllable = (cmdline_exists(b"rfkill")
-        || cmdline_exists(b"/system/bin/cmd")
-        || cmdline_exists(b"bluetoothctl")) as i32;
+    hw.bluetooth_controllable = bluetooth_controllable();
 }
 
 fn probe_airplane(hw: &mut Hardware) {
@@ -385,38 +401,105 @@ fn probe_battery(hw: &mut Hardware) {
     }
 }
 
+fn store(hw: Hardware, at: u64) {
+    let sys = system();
+    sys.hw = hw;
+    sys.hw_at = at;
+    sys.hw_valid = 1;
+}
+
+/// Refresh only facts that live in sysfs/procfs.  Command-backed probes
+/// (Termux API, pactl, amixer) can block for hundreds of milliseconds, so
+/// the UI event loop never runs them on the TTL refresh; they run on the
+/// first probe and on explicit `refresh != 0` requests.
+fn refresh_fast(hw: &mut Hardware) {
+    let prev = *hw;
+
+    if wifi_sysfs(hw) {
+        hw.wifi_controllable = wifi_controllable();
+    } else if cstr_len(&prev.wifi_iface) > 0 {
+        /* The interface we last saw through sysfs is gone. */
+        hw.wifi = HW_UNAVAILABLE;
+        hw.wifi_iface = [0; 32];
+        hw.wifi_ssid = [0; 64];
+        hw.wifi_on = 0;
+    } else {
+        /* Command-backed state (Termux) stays valid until a full probe. */
+        hw.wifi = prev.wifi;
+        hw.wifi_iface = prev.wifi_iface;
+        hw.wifi_ssid = prev.wifi_ssid;
+        hw.wifi_on = prev.wifi_on;
+    }
+
+    if bluetooth_sysfs(hw) {
+        hw.bluetooth_controllable = bluetooth_controllable();
+    } else if cstr_len(&prev.bt_name) > 0 {
+        /* The sysfs adapter disappeared. */
+        hw.bluetooth = HW_UNAVAILABLE;
+        hw.bt_name = [0; 64];
+        hw.bluetooth_on = 0;
+        hw.bluetooth_controllable = bluetooth_controllable();
+    } else {
+        /* Command-backed state stays valid until a full probe. */
+        hw.bluetooth = prev.bluetooth;
+        hw.bluetooth_on = prev.bluetooth_on;
+        hw.bluetooth_controllable = prev.bluetooth_controllable;
+    }
+
+    probe_brightness(hw);
+    probe_battery(hw);
+}
+
 pub fn hardware(out: &mut Hardware, refresh: i32) -> i32 {
     let now = now_ms();
-    {
+    let (valid, at, cached) = {
         let sys = system();
-        if sys.hw_valid == 0 || refresh != 0 || now.saturating_sub(sys.hw_at) > HW_TTL_MS {
+        (sys.hw_valid, sys.hw_at, sys.hw)
+    };
+    if valid == 0 || refresh != 0 {
+        if refresh == 0 {
+            /* First snapshot: paint fast sysfs facts immediately.  The
+             * command-backed fields are filled on the first explicit
+             * refresh so startup and the panel never wait on Termux API
+             * calls that can take longer than their 450 ms timeout. */
             let mut hw = ZERO_HARDWARE;
-            probe_wifi(&mut hw);
-            probe_bluetooth(&mut hw);
-            probe_airplane(&mut hw);
-            probe_volume(&mut hw);
-            probe_brightness(&mut hw);
-            probe_battery(&mut hw);
-            if hw.airplane == HW_UNAVAILABLE {
-                copy_cstr(
-                    &mut hw.detail,
-                    b"Android airplane control is not available here",
-                );
-            }
-            let sys = system();
-            sys.hw = hw;
-            sys.hw_at = now;
-            sys.hw_valid = 1;
+            refresh_fast(&mut hw);
+            store(hw, now);
+            *out = system().hw;
+            return OK;
         }
+        let mut hw = ZERO_HARDWARE;
+        probe_wifi(&mut hw);
+        probe_bluetooth(&mut hw);
+        probe_airplane(&mut hw);
+        probe_volume(&mut hw);
+        probe_brightness(&mut hw);
+        probe_battery(&mut hw);
+        if hw.airplane == HW_UNAVAILABLE {
+            copy_cstr(
+                &mut hw.detail,
+                b"Android airplane control is not available here",
+            );
+        }
+        store(hw, now);
+    } else if now.saturating_sub(at) > HW_TTL_MS {
+        let mut hw = cached;
+        refresh_fast(&mut hw);
+        store(hw, now);
     }
     *out = system().hw;
     OK
 }
 
-fn hw_touch() {
+/// Keep the cached hardware snapshot coherent after a successful setter so
+/// the next read does not have to run the blocking command probes again.
+fn hw_commit(f: impl FnOnce(&mut Hardware)) {
     let sys = system();
-    sys.hw_at = 0;
-    sys.hw_valid = 0;
+    if sys.hw_valid == 0 {
+        return; /* the next read will run a full probe */
+    }
+    f(&mut sys.hw);
+    sys.hw_at = now_ms();
 }
 
 fn set_result(rc: i32) -> i32 {
@@ -455,8 +538,13 @@ pub fn wifi_set(on: i32) -> i32 {
             [b"rfkill", if on != 0 { b"unblock" } else { b"block" }, b"wifi"];
         rc = run_silent(&argv, 1200);
     }
-    hw_touch();
     if rc == 0 {
+        hw_commit(|hw| {
+            hw.wifi_on = (on != 0) as i32;
+            if hw.wifi != HW_AVAILABLE {
+                hw.wifi = HW_AVAILABLE;
+            }
+        });
         events::emit(
             EV_HARDWARE,
             b"wifi",
@@ -487,8 +575,8 @@ pub fn bluetooth_set(on: i32) -> i32 {
             [b"bluetoothctl", b"power", if on != 0 { b"on" } else { b"off" }];
         rc = run_silent(&argv, 1500);
     }
-    hw_touch();
     if rc == 0 {
+        hw_commit(|hw| hw.bluetooth_on = (on != 0) as i32);
         events::emit(
             EV_HARDWARE,
             b"bluetooth",
@@ -510,8 +598,8 @@ pub fn airplane_set(on: i32) -> i32 {
         if on != 0 { b"enable" } else { b"disable" },
     ];
     let rc = run_silent(&argv, 1200);
-    hw_touch();
     if rc == 0 {
+        hw_commit(|hw| hw.airplane_on = (on != 0) as i32);
         events::emit(
             EV_HARDWARE,
             b"airplane",
@@ -566,7 +654,13 @@ pub fn volume_set(percent: i32) -> i32 {
         let argv: [&[u8]; 4] = [b"amixer", b"set", b"Master", arg.as_slice()];
         rc = run_silent(&argv, 1000);
     }
-    hw_touch();
+    if rc == 0 {
+        hw_commit(|hw| {
+            hw.volume = HW_AVAILABLE;
+            hw.volume_controllable = 1;
+            hw.volume_percent = percent;
+        });
+    }
     set_result(rc)
 }
 
@@ -598,7 +692,9 @@ pub fn volume_mute(on: i32) -> i32 {
         ];
         rc = run_silent(&argv, 1000);
     }
-    hw_touch();
+    if rc == 0 {
+        hw_commit(|hw| hw.muted = on);
+    }
     set_result(rc)
 }
 
@@ -649,6 +745,11 @@ pub fn brightness_set(percent: i32) -> i32 {
         wrote = true;
         break;
     }
-    hw_touch();
+    if wrote {
+        hw_commit(|hw| {
+            hw.brightness = HW_AVAILABLE;
+            hw.brightness_percent = percent;
+        });
+    }
     if wrote { OK } else { ERR_DENIED }
 }

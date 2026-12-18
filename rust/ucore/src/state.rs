@@ -131,6 +131,8 @@ pub struct AppsState {
     pub apps: [App; MAX_APPS],
     pub count: i32,
     pub loaded: i32,
+    /// 0 while the process table correlation for `apps` is stale.
+    pub correlated: i32,
 }
 
 impl AppsState {
@@ -139,6 +141,7 @@ impl AppsState {
             apps: [ZERO_APP; MAX_APPS],
             count: 0,
             loaded: 0,
+            correlated: 0,
         }
     }
 }

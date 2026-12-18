@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+import sys
+
+VERSION = "0.1.0"
+
+COMMANDS = {
+    "context": "context.py",
+    "inspect": "inspect.py",
+    "impact": "impact.py",
+    "build": "build.py",
+    "test": "test.py",
+    "bench": "bench.py",
+}
+
+def main():
+    if len(sys.argv) < 2:
+        print("XENUS DevKit", VERSION)
+        print("Usage: xdev <command>")
+        print("Commands:", ", ".join(COMMANDS))
+        return 0
+
+    command = sys.argv[1]
+
+    if command in ("--version", "-v"):
+        print(f"xdev {VERSION}")
+        return 0
+
+    if command in ("--help", "-h"):
+        print("Usage: xdev <command>")
+        print("Commands:", ", ".join(COMMANDS))
+        return 0
+
+    if command == "context":
+        from commands.context import main as context_main
+        return context_main(sys.argv[2:])
+
+    if command not in COMMANDS:
+        print(f"xdev: unknown command: {command}", file=sys.stderr)
+        return 2
+
+    print(f"xdev: command '{command}' is not implemented yet")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

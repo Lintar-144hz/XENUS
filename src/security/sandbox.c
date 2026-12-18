@@ -210,6 +210,8 @@ static void write_str(const char *path, const char *s)
     close(fd);
 }
 
+static int proot_detected(void);
+
 /* full fs-isolation sequence: userns + map + private mounts + tmpfs hide */
 static int probe_fs_body(void)
 {
@@ -218,6 +220,12 @@ static int probe_fs_body(void)
     char buf[64];
     int fd;
 
+    /* PRoot emulates unshare() but does not give the child a private mount
+     * namespace.  Mounting a tmpfs over /etc there would leak into the
+     * shared namespace and hide the running container's own /etc.  Report
+     * filesystem isolation as unavailable instead of destroying it. */
+    if (proot_detected())
+        return 1;
     if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0)
         return 1;
     write_str("/proc/self/setgroups", "deny");
@@ -794,8 +802,10 @@ int xenus_sandbox_apply(xenus_sandbox_tier_t tier)
         /* seccomp is REQUIRED for the sandbox tier: fail closed */
         if (f.seccomp != XENUS_FEATURE_AVAILABLE)
             return XENUS_ERR;
-        /* filesystem hiding first: seccomp then blocks ns churn */
-        if (f.fs == XENUS_FEATURE_AVAILABLE) {
+        /* filesystem hiding first: seccomp then blocks ns churn.
+         * Never mount over /etc under PRoot: its mount namespace is
+         * emulated and the tmpfs would leak into the live container. */
+        if (f.fs == XENUS_FEATURE_AVAILABLE && !proot_detected()) {
             if (hide_sensitive_paths() != 0)
                 return XENUS_ERR;
         }

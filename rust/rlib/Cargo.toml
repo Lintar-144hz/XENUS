@@ -1,0 +1,12 @@
+[package]
+name = "xenus-rlib"
+version = "0.1.0"
+edition = "2021"
+description = "Dependency-free X11 protocol core for XENUS"
+license = "MIT"
+
+[lib]
+name = "xenus_rlib"
+path = "src/lib.rs"
+
+[dependencies]

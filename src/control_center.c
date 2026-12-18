@@ -65,7 +65,7 @@ static CcHit cc_hits[48];
 static int cc_nhits;
 static char cc_status[160] = " ";
 static xenus_core_hardware_t cc_hw;
-static uint64_t cc_last_probe;
+static int cc_full_probe_done;
 static uint64_t cc_last_tick;
 
 static void cc_draw(void);
@@ -139,12 +139,9 @@ static const CcHit *cc_hit_at(int x, int y)
 
 static void cc_refresh_hw(int force)
 {
-    uint64_t now = cc_now();
-
-    if (!force && cc_last_probe && now - cc_last_probe < 4000)
-        return;
+    /* UCore rate-limits the sysfs snapshot; command-backed probes only run
+       on an explicit force, never from the one-second repaint tick. */
     xenus_core_hardware(&cc_hw, force);
-    cc_last_probe = now;
 }
 
 /* --------------------------------------------------------------- drawing */
@@ -458,7 +455,6 @@ static void cc_settings(void)
 
 static void cc_draw(void)
 {
-    uint64_t started = cc_now();
     if (!cc_win)
         return;
     cc_nhits = 0;
@@ -470,7 +466,6 @@ static void cc_draw(void)
     else
         cc_quick();
     XFlush(sc.dpy);
-    log_msg("cc profile draw=%llu ms", (unsigned long long)(cc_now() - started));
 }
 
 /* --------------------------------------------------------------- actions */
@@ -531,7 +526,7 @@ static void cc_action(int id)
             break;
         }
         rc = xenus_core_wifi_set(!cc_hw.wifi_on);
-        cc_refresh_hw(1);
+        cc_refresh_hw(0);
         snprintf(cc_status, sizeof(cc_status), "Wi-Fi: %s",
                  rc == XENUS_CORE_OK ? (cc_hw.wifi_on ? "on" : "off")
                                     : xenus_core_status_str(rc));
@@ -543,7 +538,7 @@ static void cc_action(int id)
             break;
         }
         rc = xenus_core_bluetooth_set(!cc_hw.bluetooth_on);
-        cc_refresh_hw(1);
+        cc_refresh_hw(0);
         snprintf(cc_status, sizeof(cc_status), "Bluetooth: %s",
                  rc == XENUS_CORE_OK ? (cc_hw.bluetooth_on ? "on" : "off")
                                     : xenus_core_status_str(rc));
@@ -555,7 +550,7 @@ static void cc_action(int id)
             break;
         }
         rc = xenus_core_airplane_set(!cc_hw.airplane_on);
-        cc_refresh_hw(1);
+        cc_refresh_hw(0);
         snprintf(cc_status, sizeof(cc_status), "Airplane mode: %s",
                  rc == XENUS_CORE_OK ? (cc_hw.airplane_on ? "on" : "off")
                                     : xenus_core_status_str(rc));
@@ -710,7 +705,17 @@ void control_center_show(void)
     log_msg("cc show mapped win=0x%lx", (unsigned long)cc_win);
     XFlush(sc.dpy);
     log_msg("cc profile map=%llu ms", (unsigned long long)(cc_now() - started));
+    cc_refresh_hw(0);
     cc_draw();
+    if (!cc_full_probe_done) {
+        /* One explicit probe per process fills the command-backed fields
+         * (SSID, volume, airplane, Bluetooth).  It can take about a second
+         * on Termux API, so paint the tiles first and refresh right after;
+         * the periodic TTL path stays sysfs-only. */
+        cc_full_probe_done = 1;
+        cc_refresh_hw(1);
+        cc_draw();
+    }
     log_msg("cc profile show-total=%llu ms", (unsigned long long)(cc_now() - started));
 }
 
@@ -826,7 +831,7 @@ int control_center_button(XButtonEvent *ev)
     focus_track(cc_win);
 
     if (ev->button == Button4 || ev->button == Button5) {
-        cc_refresh_hw(1);
+        cc_refresh_hw(0);
         cc_draw();
         return 1;
     }

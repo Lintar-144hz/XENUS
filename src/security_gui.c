@@ -688,6 +688,12 @@ void security_gui_show(void)
                    SG_W, SG_H, 1, 14, sg_open_done, NULL);
     }
     XMapRaised(sc.dpy, sg_win);
+    /* The dock is a system layer: keep it clickable when a tall Security
+     * Center (720 px) overlaps the bottom of the screen on short displays.
+     * The window's lower log rows may sit behind the dock, exactly like a
+     * floating panel, but dock clicks must never be stolen. */
+    if (sc.dock != None)
+        XRaiseWindow(sc.dpy, sc.dock);
     focus_track(sg_win);
     panel_update();
     XFlush(sc.dpy);
