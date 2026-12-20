@@ -14,7 +14,7 @@
 ![Display](https://img.shields.io/badge/display-core%20X11-555555?style=flat-square&logo=xorg&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Linux%20ARM64-555555?style=flat-square&logo=linux&logoColor=white)
 ![Status](https://img.shields.io/badge/status-active%20development-yellow?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)
+![License](https://img.shields.io/badge/license-GPLv3-blue?style=flat-square)
 
 <br>
 
@@ -60,7 +60,7 @@ The primary target is a mid-range ARM64 Android device running Ubuntu or Fedora 
 | **Rust dependencies** | No external crates; builds offline |
 | **Primary target** | Linux ARM64 — Ubuntu/Fedora PRoot + Termux:X11 |
 | **Status** | Active development |
-| **License** | MIT |
+| **License** | GNU GPL v3.0 |
 
 ### Quick Start
 
@@ -548,7 +548,7 @@ Documentation screenshots live in `docs/screenshots/`. To capture a fresh screen
 - Keep the build warning-free under `-Wall -Wextra -Wpedantic` and avoid architecture-specific flags.
 - Add or update a test for changed behavior; do not delete or weaken existing tests.
 - Preserve public headers in `include/xenus/` and the App API/plugin ABI unless a change is explicitly justified and documented.
-- Do not copy GPL/GTK/XFCE implementation code into this MIT project. XFCE is a behavioral reference only; see [`docs/XFCE_REFERENCE.md`](docs/XFCE_REFERENCE.md).
+- Do not copy incompatible third-party implementation code into this GPLv3 project. XFCE is a behavioral reference only; see [`docs/XFCE_REFERENCE.md`](docs/XFCE_REFERENCE.md).
 - Keep final documentation free of unsupported feature claims.
 
 ---
@@ -632,6 +632,6 @@ If you can't figure it out, just ask an AI for help.
 
 ## License
 
-XENUS is released under the **MIT License**. See [`LICENSE`](LICENSE) for the full text.
+XENUS is released under the **GNU General Public License v3.0** (GPL-3.0). See [`LICENSE`](LICENSE) for the complete license text.
 
 Copyright © 2026 Lintar-144hz.
