@@ -8,6 +8,7 @@
  *   - callbacks are plain C and must not block.
  */
 #include "motion.h"
+#include "graphics/graphics_engine.h"
 
 #include <string.h>
 #include <time.h>
@@ -268,12 +269,21 @@ int motion_active(void)
 void motion_tick(void)
 {
     uint64_t now;
+    int interval;
     int i;
 
-    if (active_count <= 0)
+    if (active_count <= 0) {
+        graphics_engine_pace_reset();
         return;
+    }
 
     now = motion_now_ms();
+    if (!graphics_engine_pace_ready(now))
+        return;
+    interval = graphics_engine_frame_interval_ms();
+    if (interval < 1)
+        interval = MOTION_FRAME_MS;
+
     for (i = 0; i < MOTION_MAX; i++) {
         Motion finish;
         Motion *m = &motions[i];
@@ -297,13 +307,13 @@ void motion_tick(void)
             continue;
         }
         /*
-         * Pace every tween to the shared 16 ms frame grid.  A poll wake-up
-         * caused by input or by another subsystem must not produce a second
-         * visual step inside the same frame; that is what makes a geometry
-         * animation look uneven even though the scheduler is correct.
+         * Pace every tween to a shared frame grid.  The Graphics Engine can
+         * request an 8 ms grid (interpolated intermediate frames); without
+         * it the historical 60 Hz grid is preserved.  A poll wake-up caused
+         * by another subsystem must not step a second time in one frame.
          */
         {
-            uint64_t frame = elapsed / MOTION_FRAME_MS;
+            uint64_t frame = elapsed / (uint64_t)interval;
 
             if (frame <= m->last_frame)
                 continue;
@@ -314,18 +324,26 @@ void motion_tick(void)
            after the call. */
         run_step(m, motion_ease(m->easing, t));
     }
+    if (active_count > 0)
+        graphics_engine_pace_presented(now);
+    else
+        graphics_engine_pace_reset();
 }
 
 int motion_timeout_ms(void)
 {
     uint64_t now;
     int best = -1;
+    int interval;
     int i;
 
     if (active_count <= 0)
         return -1;
 
     now = motion_now_ms();
+    interval = graphics_engine_frame_interval_ms();
+    if (interval < 1)
+        interval = MOTION_FRAME_MS;
     for (i = 0; i < MOTION_MAX; i++) {
         Motion *m = &motions[i];
         uint64_t elapsed;
@@ -338,10 +356,11 @@ int motion_timeout_ms(void)
             return 0;
         {
             uint64_t left = (uint64_t)m->duration - elapsed;
-            uint64_t next = MOTION_FRAME_MS - (elapsed % MOTION_FRAME_MS);
+            uint64_t next =
+                (uint64_t)interval - (elapsed % (uint64_t)interval);
 
-            /* sleep to the next fixed 60 Hz boundary so frame intervals do
-               not drift by the event-loop processing time */
+            /* sleep to the next frame boundary so intervals do not drift
+               by the event-loop processing time */
             if (next > left)
                 next = left;
             ms = (int)next;
@@ -350,6 +369,12 @@ int motion_timeout_ms(void)
             ms = 1;
         if (best < 0 || ms < best)
             best = ms;
+    }
+    {
+        int pms = graphics_engine_pace_timeout_ms(now);
+
+        if (pms >= 0 && (best < 0 || pms < best))
+            best = pms;
     }
     return best;
 }

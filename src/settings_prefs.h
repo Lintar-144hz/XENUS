@@ -29,5 +29,7 @@ int settings_prefs_set_show_tray(int on);
 int settings_prefs_set_animations(int on);
 int settings_prefs_set_desktop_apps(int on);
 int settings_prefs_set_focus_follows_mouse(int on);
+int settings_prefs_set_graphics(int enabled, int adaptive, int spatial,
+                                int temporal, int interpolation, int pacing);
 
 #endif /* XENUS_SETTINGS_PREFS_H */

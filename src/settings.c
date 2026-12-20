@@ -13,6 +13,7 @@
  */
 #include "xenus.h"
 #include "settings_prefs.h"
+#include "graphics/graphics_engine.h"
 #include <xenus/session.h>
 
 #include <xenus/config_channels.h>
@@ -37,7 +38,7 @@
 #define ST_PAD      22
 #define ST_ROW_H    34
 #define ST_ROW_GAP  4
-#define ST_MAX_HITS 40
+#define ST_MAX_HITS 64
 #define ST_WALL_MAX 32
 #define ST_WALL_ROWS 4
 
@@ -76,7 +77,8 @@ enum {
     ST_ID_DISPLAY_MODE_BASE = 270,
     ST_ID_NET_REFRESH = 280,
     ST_ID_SOUND_DETECT = 281,
-    ST_ID_GOV_BASE = 290
+    ST_ID_GOV_BASE = 290,
+    ST_ID_GRAPHICS_BASE = 300
 };
 
 enum {
@@ -508,6 +510,18 @@ static void st_button(int x, int y, int w, int h, const char *label, int id,
         st_hit(x, y, w, h, id);
 }
 
+static void st_toggle_compact(int x, int y, int w, int id, const char *title,
+                              int on, int enabled)
+{
+    int hover = st_hover == id;
+
+    if (hover)
+        ui_round_fill(st_win, x - 8, y - 2, w + 16, 28, 7, st_surface_hi());
+    st_text(x, y + 17, title, enabled ? cfg.col_panel_fg : st_muted());
+    ui_draw_toggle(st_win, x + w - 54, y + 2, 46, 24, on, hover && enabled);
+    st_hit(x - 8, y - 2, w + 16, 28, id);
+}
+
 static void st_toggle_row(int x, int y, int w, int id, const char *title,
                           const char *detail, int on)
 {
@@ -744,45 +758,84 @@ static void st_input_apply(int delay, int rate)
 
 static void st_display(int x, int y, int w)
 {
-    char value[128];
+    char value[160];
     const char *modes[4] = { "Fill", "Fit", "Center", "Stretch" };
     const char *keys[4] = { "fill", "fit", "center", "stretch" };
+    const char *gfx_titles[6] = {
+        "Graphics Engine",
+        "Adaptive Resolution",
+        "Spatial Upscaling",
+        "Temporal Upscaling (unsupported)",
+        "Frame Interpolation",
+        "Frame Pacing"
+    };
     char mode[32] = "fill";
+    int temporal_ok = graphics_engine_temporal_supported();
+    int master = cfg.graphics_engine;
+    int gfx_on[6];
+    int gfx_enabled[6];
     int i;
 
-    st_card(x, y, w, 150);
-    st_small(x + 20, y + 22, "DETECTED DISPLAY", st_muted());
-    snprintf(value, sizeof(value), "%d x %d", sc.sw, sc.sh);
-    st_kv(x + 20, y + 52, "Resolution", value);
-    st_kv(x + 20, y + 76, "X screen", DisplayString(sc.dpy));
+    gfx_on[0] = master;
+    gfx_on[1] = master && cfg.graphics_adaptive;
+    gfx_on[2] = master && cfg.graphics_spatial;
+    gfx_on[3] = master && temporal_ok && cfg.graphics_temporal;
+    gfx_on[4] = master && cfg.graphics_interpolation;
+    gfx_on[5] = master && cfg.graphics_pacing;
+    gfx_enabled[0] = 1;
+    for (i = 1; i < 6; i++)
+        gfx_enabled[i] = master && (i != 3 || temporal_ok);
+
+    st_card(x, y, w, 72);
+    st_small(x + 20, y + 18, "DETECTED DISPLAY", st_muted());
+    snprintf(value, sizeof(value), "%d x %d  |  X screen %s", sc.sw, sc.sh,
+             DisplayString(sc.dpy));
     if (xenus_channels_ready()) {
         char primary[64] = "";
 
-        if (xenus_channels_get_string(XENUS_CH_DISPLAY, "primary", primary,
-                                      sizeof(primary)) == XENUS_OK && *primary)
-            st_kv(x + 20, y + 100, "Primary output", primary);
         (void)xenus_channels_get_string(XENUS_CH_DISPLAY, "wallpaper_mode",
                                         mode, sizeof(mode));
+        if (xenus_channels_get_string(XENUS_CH_DISPLAY, "primary", primary,
+                                      sizeof(primary)) == XENUS_OK && *primary) {
+            size_t used = strlen(value);
+
+            if (used + 20 < sizeof(value))
+                snprintf(value + used, sizeof(value) - used, "  |  %s",
+                         primary);
+        }
     }
-    st_small(x + 20, y + 128,
-             "Resolution switching needs XRandR and is not linked in this build.",
+    st_text(x + 20, y + 40, value, cfg.col_panel_fg);
+    st_small(x + 20, y + 58,
+             "XRandR resolution switching is not linked in this build.",
              ui_yellow());
 
-    y += 164;
-    st_card(x, y, w, 150);
-    st_small(x + 20, y + 22, "WALLPAPER SCALING", st_muted());
-    st_small(x + 20, y + 44,
-             "Applied by feh when the desktop wallpaper is set.", st_muted());
+    y += 78;
+    st_card(x, y, w, 84);
+    st_small(x + 20, y + 18, "WALLPAPER SCALING", st_muted());
     for (i = 0; i < 4; i++) {
         int bw = (w - 56) / 4 - 6;
 
-        st_button(x + 20 + i * (bw + 6), y + 66, bw, 32, modes[i],
+        st_button(x + 20 + i * (bw + 6), y + 34, bw, 28, modes[i],
                   ST_ID_DISPLAY_MODE_BASE + i, strcmp(mode, keys[i]) == 0, 1);
     }
-    st_small(x + 20, y + 120,
+    st_small(x + 20, y + 72,
              apps_have("feh") ? "feh detected: preview and apply are available."
                               : "feh not found: image scaling is unavailable.",
              apps_have("feh") ? st_muted() : ui_yellow());
+
+    y += 90;
+    st_card(x, y, w, 210);
+    st_small(x + 20, y + 18, "GRAPHICS ENGINE", st_muted());
+    for (i = 0; i < 6; i++) {
+        st_toggle_compact(x + 20, y + 32 + i * 28, w - 48,
+                          ST_ID_GRAPHICS_BASE + i, gfx_titles[i],
+                          gfx_on[i], gfx_enabled[i]);
+    }
+    if (!temporal_ok)
+        st_small_clip(x + 20, x + w - 20, y + 204,
+                      st_muted(),
+                      "Temporal upscaling needs compositor frame history; "
+                      "Xlib session does not provide it.");
 }
 
 static void st_input(int x, int y, int w)
@@ -1421,6 +1474,50 @@ static void st_action(int id)
         if (rate > 100) rate = 100;
         st_input_apply(delay, rate);
         st_set_status("Keyboard repeat rate applied.");
+        st_draw();
+        break;
+    }
+    case ST_ID_GRAPHICS_BASE:
+    case ST_ID_GRAPHICS_BASE + 1:
+    case ST_ID_GRAPHICS_BASE + 2:
+    case ST_ID_GRAPHICS_BASE + 3:
+    case ST_ID_GRAPHICS_BASE + 4:
+    case ST_ID_GRAPHICS_BASE + 5: {
+        int idx = id - ST_ID_GRAPHICS_BASE;
+        int en = cfg.graphics_engine;
+        int ad = cfg.graphics_adaptive;
+        int sp = cfg.graphics_spatial;
+        int te = cfg.graphics_temporal;
+        int in = cfg.graphics_interpolation;
+        int pa = cfg.graphics_pacing;
+
+        if (idx == 3) {
+            st_set_status(graphics_engine_unavailable_reason(
+                GE_FEATURE_TEMPORAL_UPSCALING));
+            st_draw();
+            break;
+        }
+        if (idx > 0 && !en) {
+            st_set_status("Enable Graphics Engine first.");
+            st_draw();
+            break;
+        }
+        switch (idx) {
+        case 0: en = !en; break;
+        case 1: ad = !ad; break;
+        case 2: sp = !sp; break;
+        case 4: in = !in; break;
+        case 5: pa = !pa; break;
+        default: break;
+        }
+        if (settings_prefs_set_graphics(en, ad, sp, te, in, pa) != 0) {
+            st_error_status("Graphics preferences not saved");
+            st_draw();
+            break;
+        }
+        graphics_apply_config();
+        shell_refresh_theme();
+        st_set_status("Graphics Engine settings applied.");
         st_draw();
         break;
     }

@@ -4,6 +4,7 @@
  */
 #include "xenus.h"
 #include "motion.h"
+#include "graphics/graphics_engine.h"
 #include "auth_screen.h"
 #include "cache.h"
 #include "settings_prefs.h"
@@ -229,6 +230,21 @@ static void setup_cursors(void)
 
 static Pixmap wallpaper_pm;
 
+void graphics_apply_config(void)
+{
+    GraphicsEngineConfig g;
+
+    g.enabled = cfg.graphics_engine;
+    g.adaptive_resolution = cfg.graphics_adaptive;
+    g.spatial_upscaling = cfg.graphics_spatial;
+    g.temporal_upscaling = cfg.graphics_temporal;
+    g.frame_interpolation = cfg.graphics_interpolation;
+    g.frame_pacing = cfg.graphics_pacing;
+    graphics_engine_configure(&g);
+    if (cfg.graphics_temporal && !graphics_engine_temporal_supported())
+        log_msg("graphics: temporal upscaling unavailable on Xlib backend");
+}
+
 static int wp_isqrt(unsigned long v)
 {
     unsigned long r = 0, b = 1UL << 30;
@@ -245,6 +261,142 @@ static int wp_isqrt(unsigned long v)
         b >>= 2;
     }
     return (int)r;
+}
+
+/*
+ * Software canvas path for the internal Graphics Engine.  Pure pixel work
+ * lives in graphics_engine.c; this function only builds the desktop
+ * gradient, hands it to the engine for spatial conversion, and presents the
+ * final full-size buffer through normal Xlib XPutImage.  Returns 0 when the
+ * X server visual is not a packed LSB 24/32-bit TrueColor surface so the
+ * caller can fall back to the original Xlib line renderer.
+ */
+static int render_wallpaper_canvas(Pixmap pm, GC wgc, int r1, int g1, int b1,
+                                   int r2, int g2, int b2)
+{
+    static const struct {
+        unsigned long color;
+        int cx, cy, rw, rh, strength;
+    } glows[] = {
+        { 0x3d6f9eUL, 82, 18, 64, 58, 18 },
+        { 0x6b4f9aUL, 24, 82, 58, 52, 14 }
+    };
+    uint8_t *src, *dst;
+    XImage *img;
+    int rw = 1, rh = 1;
+    int x, y;
+    unsigned int gi;
+
+    if (!sc.dpy || !sc.visual || (sc.depth != 24 && sc.depth != 32) ||
+        ImageByteOrder(sc.dpy) != LSBFirst)
+        return 0;
+    if (sc.visual->red_mask != 0xff0000UL ||
+        sc.visual->green_mask != 0xff00UL ||
+        sc.visual->blue_mask != 0xffUL)
+        return 0;
+    graphics_engine_render_size(sc.sw, sc.sh, 0, &rw, &rh);
+    if (rw < 1 || rh < 1 || rw > sc.sw || rh > sc.sh)
+        return 0;
+    if ((size_t)rw * (size_t)rh > SIZE_MAX / 4u ||
+        (size_t)sc.sw * (size_t)sc.sh > SIZE_MAX / 4u)
+        return 0;
+    src = malloc((size_t)rw * (size_t)rh * 4u);
+    dst = malloc((size_t)sc.sw * (size_t)sc.sh * 4u);
+    if (!src || !dst) {
+        free(src);
+        free(dst);
+        return 0;
+    }
+
+    for (y = 0; y < rh; y++) {
+        int sy = rh > 1 ? y * (sc.sh - 1) / (rh - 1) : 0;
+        int den = sc.sh > 1 ? sc.sh - 1 : 1;
+        int r = r1 + ((r2 - r1) * sy) / den;
+        int g = g1 + ((g2 - g1) * sy) / den;
+        int b = b1 + ((b2 - b1) * sy) / den;
+        uint32_t *row = (uint32_t *)(void *)(src + (size_t)y *
+                                              (size_t)rw * 4u);
+
+        r = r < 0 ? 0 : (r > 255 ? 255 : r);
+        g = g < 0 ? 0 : (g > 255 ? 255 : g);
+        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+        for (x = 0; x < rw; x++)
+            row[x] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    }
+
+    if (cfg.col_wallpaper_top != cfg.col_wallpaper_bottom) {
+        for (gi = 0; gi < sizeof(glows) / sizeof(glows[0]); gi++) {
+            int cx = rw * glows[gi].cx / 100;
+            int cy = rh * glows[gi].cy / 100;
+            int grw = rw * glows[gi].rw / 100;
+            int grh = rh * glows[gi].rh / 100;
+            int sy;
+
+            if (grh < 2)
+                continue;
+            for (sy = cy - grh / 2; sy <= cy + grh / 2; sy++) {
+                long dy = 2L * (sy - cy);
+                long rem = (long)grh * grh - dy * dy;
+                int halfw, seg;
+                int s_screen;
+                int br, bg, bb;
+                unsigned long base;
+                uint32_t *row;
+
+                if (rem <= 0 || sy < 0 || sy >= rh)
+                    continue;
+                halfw = (int)((long)grw * wp_isqrt((unsigned long)rem) /
+                              (2L * grh));
+                if (halfw < 1)
+                    continue;
+                s_screen = rh > 1 ? sy * (sc.sh - 1) / (rh - 1) : 0;
+                br = r1 + ((r2 - r1) * s_screen) /
+                           (sc.sh > 1 ? sc.sh - 1 : 1);
+                bg = g1 + ((g2 - g1) * s_screen) /
+                           (sc.sh > 1 ? sc.sh - 1 : 1);
+                bb = b1 + ((b2 - b1) * s_screen) /
+                           (sc.sh > 1 ? sc.sh - 1 : 1);
+                base = (unsigned long)br << 16 | (unsigned long)bg << 8 |
+                       (unsigned long)bb;
+                row = (uint32_t *)(void *)(src + (size_t)sy *
+                                            (size_t)rw * 4u);
+                for (seg = 0; seg < 32; seg++) {
+                    int x0 = cx - halfw + 2 * halfw * seg / 32;
+                    int x1 = cx - halfw + 2 * halfw * (seg + 1) / 32;
+                    double tx = -1.0 + (2.0 * seg + 1.0) / 32.0;
+                    double fade = 1.0 - (double)(dy * dy) /
+                                  ((double)grh * grh) - tx * tx;
+                    int pct, px;
+
+                    if (fade <= 0.0 || x1 <= x0)
+                        continue;
+                    pct = (int)(glows[gi].strength * fade + 0.5);
+                    if (pct <= 0)
+                        continue;
+                    for (px = x0; px < x1; px++)
+                        row[px] =
+                            (uint32_t)ui_mix(base, glows[gi].color, pct);
+                }
+            }
+        }
+    }
+
+    if (graphics_engine_upscale_rgba(src, rw, rh, dst, sc.sw, sc.sh) != 0) {
+        free(src);
+        free(dst);
+        return 0;
+    }
+    free(src);
+    img = XCreateImage(sc.dpy, sc.visual, (unsigned)sc.depth, ZPixmap, 0,
+                       (char *)dst, (unsigned)sc.sw, (unsigned)sc.sh, 32, 0);
+    if (!img) {
+        free(dst);
+        return 0;
+    }
+    XPutImage(sc.dpy, pm, wgc, img, 0, 0, 0, 0, (unsigned)sc.sw,
+              (unsigned)sc.sh);
+    XDestroyImage(img);
+    return 1;
 }
 
 static void setup_wallpaper(void)
@@ -270,6 +422,14 @@ static void setup_wallpaper(void)
         return;
     wgc = XCreateGC(sc.dpy, wallpaper_pm, 0, NULL);
 
+    {
+        int rendered = 0;
+
+        if (cfg.graphics_engine &&
+            (cfg.graphics_adaptive || cfg.graphics_spatial))
+            rendered = render_wallpaper_canvas(wallpaper_pm, wgc,
+                                               r1, g1, b1, r2, g2, b2);
+        if (!rendered) {
     for (y = 0; y < sc.sh; y++) {
         int r = r1 + ((r2 - r1) * y) / (sc.sh > 1 ? sc.sh - 1 : 1);
         int g = g1 + ((g2 - g1) * y) / (sc.sh > 1 ? sc.sh - 1 : 1);
@@ -337,6 +497,8 @@ static void setup_wallpaper(void)
                                    (unsigned)(x1 - x0), 1);
                 }
             }
+        }
+    }
         }
     }
     XFreeGC(sc.dpy, wgc);
@@ -747,6 +909,7 @@ static void cleanup(void)
     XSync(sc.dpy, False);
     XCloseDisplay(sc.dpy);
     sc.dpy = NULL;
+    graphics_engine_shutdown();
     motion_shutdown();
 
     if (sc.lock_fd >= 0) {
@@ -997,6 +1160,8 @@ int main(int argc, char **argv)
     setup_cursors();
     setup_root();
     setup_ewmh();
+    graphics_engine_init();
+    graphics_apply_config();
     setup_wallpaper();
     motion_init();
     overview_init();

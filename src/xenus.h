@@ -69,6 +69,14 @@ typedef struct {
     int accent;                        /* 0 blue, 1 silver, 2 graphite */
     int animations;                    /* 1 = subtle shell motion */
 
+    /* XENUS Graphics Engine (internal canvas + shell motion enhancements) */
+    int graphics_engine;                /* master switch */
+    int graphics_adaptive;              /* adaptive internal resolution */
+    int graphics_spatial;               /* spatial upscaling */
+    int graphics_temporal;              /* requested temporal upscaling */
+    int graphics_interpolation;         /* shell motion frame interpolation */
+    int graphics_pacing;                /* frame pacing */
+
     /* colour strings (parsed after the display is open) */
     char s_background[32];
     char s_wallpaper_top[32];
@@ -113,6 +121,9 @@ typedef struct {
     MenuEntry menu[MAX_MENU_ITEMS];     /* pinned entries from the config */
     int menu_count;
 } Config;
+
+/* main.c: synchronise the generic Graphics Engine with the live Config. */
+void graphics_apply_config(void);
 
 /* ----------------------------------------------------------------- client */
 

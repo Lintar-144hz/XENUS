@@ -84,7 +84,3 @@ __pycache__/
 
 # Generated Graphify cache
 /graphify-out/cache/
-
-# Rust build artifacts
-/rust/rlib/target/
-/rust/rlib/capi/target/

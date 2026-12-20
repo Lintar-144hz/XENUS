@@ -449,6 +449,12 @@ static int resolve_target(const char *word, char *out, size_t out_len)
  * unresolved-target fallbacks here; ALLOW/RESTRICT/SANDBOX outcomes are
  * audited by spawn() once the child verified its restrictions.
  */
+static int command_requires_shell(const char *cmd)
+{
+    static const char meta[] = "|&;<>()$`\\\"'*?[]{}~!\n=";
+    return cmd && strpbrk(cmd, meta) != NULL;
+}
+
 int xenus_security_gate_exec(const char *cmd, xenus_decision_t *out)
 {
     char word[XENUS_PATH_MAX];
@@ -481,6 +487,15 @@ int xenus_security_gate_exec(const char *cmd, xenus_decision_t *out)
                  (int)(sizeof(last_exec_subject) - 1), word);
     else
         snprintf(last_exec_subject, sizeof(last_exec_subject), "-");
+
+    if (command_requires_shell(cmd)) {
+        *out = XENUS_DECIDE_DENY;
+        xenus__stats()->denied++;
+        xenus_audit_log(XENUS_AUDIT_PROCESS_BLOCKED,
+                        last_exec_subject, 95,
+                        "shell command requires dedicated security validation");
+        return XENUS_OK;
+    }
 
     if (!have_target) {
         /* unknown target: policy default = restricted execution */

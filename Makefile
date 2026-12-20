@@ -29,7 +29,7 @@ OPT       ?= -O2
 
 CFLAGS    = $(STD) $(WARN) $(OPT) $(EXTRA_CFLAGS)
 # public App API headers live in include/, the API itself in src/api + src/plugin
-CPPFLAGS += -Iinclude -Irust/rlib/include
+CPPFLAGS += -Iinclude
 LDFLAGS   ?= $(EXTRA_LDFLAGS)
 LDLIBS    ?= -lX11 -ldl -lcrypt
 
@@ -78,20 +78,8 @@ UCORE_RLIB = $(UCORE_RS_DIR)/target/release/libxenus_ucore.a
 endif
 UCORE_RS_SRC = $(wildcard $(UCORE_RS_DIR)/src/*.rs) $(UCORE_RS_DIR)/Cargo.toml \
                $(UCORE_RS_DIR)/Cargo.lock
-# XENUS Rlib C ABI (Stages 6-8): native X11 protocol client staticlib.
-RLIB_CAPI_RS_DIR = rust/rlib/capi
-RLIB_CAPI_LIB = $(RLIB_CAPI_RS_DIR)/target/release/libxenus_rlib_capi.a
-RLIB_CAPI_SRC = $(wildcard rust/rlib/src/*.rs rust/rlib/src/*/*.rs \
-                           rust/rlib/src/*/*/*.rs) \
-                $(wildcard $(RLIB_CAPI_RS_DIR)/src/*.rs) \
-                rust/rlib/Cargo.toml $(RLIB_CAPI_RS_DIR)/Cargo.toml \
-                $(RLIB_CAPI_RS_DIR)/Cargo.lock
-
-# native artifacts required by Rust's static libstd (glibc targets).
-# rustc 1.75 staticlibs embed the same std symbols in UCore and Rlib C ABI;
-# allow their identical standard-library definitions when both are linked.
-RUST_LIBS = -Wl,--allow-multiple-definition $(RLIB_CAPI_LIB) \
-            -lpthread -lm -lrt -lutil
+# native artifacts required by Rust's static libstd (glibc targets)
+RUST_LIBS = -lpthread -lm -lrt -lutil
 
 # Native Installation Manager (Rust, no external crates).
 INSTALLER_RS_DIR = rust/installer
@@ -108,7 +96,8 @@ SRC = src/main.c src/util.c src/ui.c src/config.c src/wm.c src/input.c \
       src/desktop.c src/security_gui.c src/text_editor.c src/taskbar.c src/system_center.c \
       src/settings.c src/settings_prefs.c src/control_center.c src/notification_center.c src/auth_screen.c \
       src/motion.c src/overview.c src/winfx.c src/session.c src/tray.c src/panel_modules.c \
-      src/notification_service.c src/wallpaper.c src/fm_ops.c src/clipboard.c src/status.c
+      src/notification_service.c src/wallpaper.c src/fm_ops.c src/clipboard.c src/status.c \
+      src/graphics/graphics_engine.c
 OBJ = $(patsubst %.c,$(OBJDIR)/%.o,$(SRC))
 
 # the App API + plugin system: a static library shared by xenus and the tests
@@ -142,7 +131,8 @@ TESTBIN = tests/testclient tests/rootpixel tests/screenshot tests/api_test \
           tests/runner_test tests/config_channels_test \
           tests/notification_service_test tests/wallpaper_test tests/fm_ops_test \
           tests/clipboard_test tests/status_test tests/net_dns_test \
-          tests/apps_registry_test tests/spawn_argv_test tests/rlib_capi_test
+          tests/apps_registry_test tests/spawn_argv_test \
+          tests/graphics_engine_test tests/graphics_prefs_test
 
 # The cache engine now lives in Rust (rust/ucore/src/cache.rs).  The C module
 # is kept unmodified as the equivalence/benchmark reference, with renamed
@@ -176,17 +166,12 @@ $(UCORE_RLIB): $(UCORE_RS_SRC)
 	$(CARGO) build --manifest-path $(UCORE_RS_DIR)/Cargo.toml \
 		$(UCORE_RS_FLAGS) --offline --locked
 
-$(RLIB_CAPI_LIB): $(RLIB_CAPI_SRC)
-	@mkdir -p $(dir $@)
-	$(CARGO) build --manifest-path $(RLIB_CAPI_RS_DIR)/Cargo.toml \
-		--release --offline --locked
-
 $(INSTALLER_BIN): $(INSTALLER_RS_SRC)
 	@mkdir -p $(dir $@)
 	$(CARGO) build --manifest-path $(INSTALLER_RS_DIR)/Cargo.toml \
 		--release --offline --locked
 
-$(APILIB): $(APIOBJ) $(RLIB_CAPI_LIB) Makefile
+$(APILIB): $(APIOBJ)
 	@mkdir -p $(dir $@)
 	rm -f $@
 	$(AR) rcs $@ $(APIOBJ)
@@ -227,13 +212,6 @@ tests/cache_test: tests/cache_test.c src/cache.h $(APILIB) $(UCORE_RLIB)
 tests/spawn_argv_test: tests/spawn_argv_test.c src/util.c src/util_internal.h \
                        $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/spawn_argv_test.c src/util.c \
-		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
-		$(LDLIBS) $(RUST_LIBS)
-
-tests/rlib_capi_test: tests/rlib_capi_test.c rust/rlib/include/xenus_rlib.h \
-                      $(APILIB) $(UCORE_RLIB)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ \
-		tests/rlib_capi_test.c \
 		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
 		$(LDLIBS) $(RUST_LIBS)
 
@@ -314,6 +292,21 @@ tests/status_test: tests/status_test.c src/status.c $(APILIB) $(UCORE_RLIB)
 		tests/status_test.c src/status.c \
 		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
 		$(LDLIBS) $(RUST_LIBS)
+
+tests/graphics_engine_test: tests/graphics_engine_test.c \
+                            src/graphics/graphics_engine.c \
+                            src/graphics/graphics_engine.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ \
+		tests/graphics_engine_test.c src/graphics/graphics_engine.c
+
+tests/graphics_prefs_test: tests/graphics_prefs_test.c \
+                           $(OBJDIR)/src/settings_prefs.o $(OBJDIR)/src/config.o \
+                           $(OBJDIR)/src/util.o $(APILIB) $(UCORE_RLIB)
+	$(CC) -Isrc $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ \
+		tests/graphics_prefs_test.c $(OBJDIR)/src/settings_prefs.o \
+		$(OBJDIR)/src/config.o $(OBJDIR)/src/util.o \
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(DBUS_LIBS) $(RUST_LIBS)
 
 tests/auth_test: tests/auth_test.c src/core/auth.c include/xenus/ucore.h \
                  src/bios/bios_config.c $(UCORE_RLIB)
@@ -422,14 +415,11 @@ test: $(BIN) $(TESTBIN) hal $(INSTALLER_BIN)
 	./tests/auth_test
 	@echo "== XENUS memory safety tests =="
 	./tests/memory_safety_test
+	@echo "== XENUS Graphics Engine tests =="
+	./tests/graphics_engine_test
+	./tests/graphics_prefs_test
 	@echo "== XENUS App API tests =="
 	./tests/api_test $(EXAMPLE_SO) $(BADVER_SO) $(FAILINIT_SO)
-	@echo "== XENUS Rlib C ABI / App API window tests =="
-	@if command -v xvfb-run >/dev/null 2>&1; then \
-		xvfb-run -a ./tests/rlib_capi_test; \
-	else \
-		echo "xvfb-run unavailable; skipping Xvfb Rlib C ABI test"; \
-	fi
 	@echo "== XENUS security boundary tests =="
 	./tests/security_test $(EXAMPLE_SO)
 	@echo "== XENUS test suite (limit $(TEST_TIMEOUT)s) =="

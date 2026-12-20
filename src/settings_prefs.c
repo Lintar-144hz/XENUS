@@ -45,7 +45,7 @@ static char *palette_field(size_t index)
 static int define_schema(void)
 {
     Config def;
-    xenus_cfg_spec_t specs[9 + PALETTE_COUNT];
+    xenus_cfg_spec_t specs[15 + PALETTE_COUNT];
     size_t n = 0;
     size_t i;
     int rc;
@@ -70,6 +70,18 @@ static int define_schema(void)
                                      "1", 0, 0, 0, NULL };
     specs[n++] = (xenus_cfg_spec_t){ "desktop_apps", XENUS_CFG_BOOL, "0",
                                      0, 0, 0, NULL };
+    specs[n++] = (xenus_cfg_spec_t){ "graphics_engine", XENUS_CFG_BOOL, "0",
+                                     0, 0, 0, NULL };
+    specs[n++] = (xenus_cfg_spec_t){ "graphics_adaptive", XENUS_CFG_BOOL,
+                                     "0", 0, 0, 0, NULL };
+    specs[n++] = (xenus_cfg_spec_t){ "graphics_spatial", XENUS_CFG_BOOL,
+                                     "0", 0, 0, 0, NULL };
+    specs[n++] = (xenus_cfg_spec_t){ "graphics_temporal", XENUS_CFG_BOOL,
+                                     "0", 0, 0, 0, NULL };
+    specs[n++] = (xenus_cfg_spec_t){ "graphics_interpolation", XENUS_CFG_BOOL,
+                                     "0", 0, 0, 0, NULL };
+    specs[n++] = (xenus_cfg_spec_t){ "graphics_pacing", XENUS_CFG_BOOL,
+                                     "0", 0, 0, 0, NULL };
 
     for (i = 0; i < PALETTE_COUNT; i++) {
         specs[n++] = (xenus_cfg_spec_t){
@@ -142,6 +154,30 @@ static void apply_cfg(void)
     if (xenus_cfg_source(&prefs, "desktop_apps") != XENUS_CFG_SOURCE_DEFAULT &&
         xenus_cfg_get_bool(&prefs, "desktop_apps", &v) == XENUS_OK)
         cfg.desktop_apps = v;
+    if (xenus_cfg_source(&prefs, "graphics_engine") !=
+            XENUS_CFG_SOURCE_DEFAULT &&
+        xenus_cfg_get_bool(&prefs, "graphics_engine", &v) == XENUS_OK)
+        cfg.graphics_engine = v;
+    if (xenus_cfg_source(&prefs, "graphics_adaptive") !=
+            XENUS_CFG_SOURCE_DEFAULT &&
+        xenus_cfg_get_bool(&prefs, "graphics_adaptive", &v) == XENUS_OK)
+        cfg.graphics_adaptive = v;
+    if (xenus_cfg_source(&prefs, "graphics_spatial") !=
+            XENUS_CFG_SOURCE_DEFAULT &&
+        xenus_cfg_get_bool(&prefs, "graphics_spatial", &v) == XENUS_OK)
+        cfg.graphics_spatial = v;
+    if (xenus_cfg_source(&prefs, "graphics_temporal") !=
+            XENUS_CFG_SOURCE_DEFAULT &&
+        xenus_cfg_get_bool(&prefs, "graphics_temporal", &v) == XENUS_OK)
+        cfg.graphics_temporal = v;
+    if (xenus_cfg_source(&prefs, "graphics_interpolation") !=
+            XENUS_CFG_SOURCE_DEFAULT &&
+        xenus_cfg_get_bool(&prefs, "graphics_interpolation", &v) == XENUS_OK)
+        cfg.graphics_interpolation = v;
+    if (xenus_cfg_source(&prefs, "graphics_pacing") !=
+            XENUS_CFG_SOURCE_DEFAULT &&
+        xenus_cfg_get_bool(&prefs, "graphics_pacing", &v) == XENUS_OK)
+        cfg.graphics_pacing = v;
     if (xenus_cfg_source(&prefs, "wallpaper") != XENUS_CFG_SOURCE_DEFAULT) {
         const char *wp = xenus_cfg_get(&prefs, "wallpaper");
 
@@ -323,6 +359,27 @@ int settings_prefs_set_focus_follows_mouse(int on)
         return -1;
     if (xenus_cfg_set_bool(&prefs, "focus_follows_mouse", on ? 1 : 0) !=
         XENUS_OK)
+        return -1;
+    return save_and_apply();
+}
+
+int settings_prefs_set_graphics(int enabled, int adaptive, int spatial,
+                                int temporal, int interpolation, int pacing)
+{
+    if (reload_for_write() != 0)
+        return -1;
+    if (xenus_cfg_set_bool(&prefs, "graphics_engine", enabled ? 1 : 0) !=
+            XENUS_OK ||
+        xenus_cfg_set_bool(&prefs, "graphics_adaptive", adaptive ? 1 : 0) !=
+            XENUS_OK ||
+        xenus_cfg_set_bool(&prefs, "graphics_spatial", spatial ? 1 : 0) !=
+            XENUS_OK ||
+        xenus_cfg_set_bool(&prefs, "graphics_temporal", temporal ? 1 : 0) !=
+            XENUS_OK ||
+        xenus_cfg_set_bool(&prefs, "graphics_interpolation",
+                           interpolation ? 1 : 0) != XENUS_OK ||
+        xenus_cfg_set_bool(&prefs, "graphics_pacing", pacing ? 1 : 0) !=
+            XENUS_OK)
         return -1;
     return save_and_apply();
 }

@@ -23,6 +23,12 @@ void config_defaults(Config *c)
     c->theme = 0;                       /* dark */
     c->accent = 0;                      /* system blue */
     c->animations = 1;
+    c->graphics_engine = 0;
+    c->graphics_adaptive = 0;
+    c->graphics_spatial = 0;
+    c->graphics_temporal = 0;
+    c->graphics_interpolation = 0;
+    c->graphics_pacing = 0;
     c->focus_follows_mouse = 1;
     c->show_clock = 1;
     c->show_tray = 1;
@@ -151,6 +157,19 @@ int config_load(Config *c, const char *path)
                 c->accent = to_int(val, 0, 2, 0);
         } else if (strcmp(key, "animations") == 0)
             c->animations = to_int(val, 0, 1, 1);
+        else if (strcmp(key, "graphics_engine") == 0)
+            c->graphics_engine = to_int(val, 0, 1, c->graphics_engine);
+        else if (strcmp(key, "graphics_adaptive") == 0)
+            c->graphics_adaptive = to_int(val, 0, 1, c->graphics_adaptive);
+        else if (strcmp(key, "graphics_spatial") == 0)
+            c->graphics_spatial = to_int(val, 0, 1, c->graphics_spatial);
+        else if (strcmp(key, "graphics_temporal") == 0)
+            c->graphics_temporal = to_int(val, 0, 1, c->graphics_temporal);
+        else if (strcmp(key, "graphics_interpolation") == 0)
+            c->graphics_interpolation =
+                to_int(val, 0, 1, c->graphics_interpolation);
+        else if (strcmp(key, "graphics_pacing") == 0)
+            c->graphics_pacing = to_int(val, 0, 1, c->graphics_pacing);
         else if (strcmp(key, "show_clock") == 0)
             c->show_clock = to_int(val, 0, 1, 1);
         else if (strcmp(key, "title_height") == 0)

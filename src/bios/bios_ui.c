@@ -2427,6 +2427,8 @@ int main(int argc, char **argv)
             XNextEvent(ui.dpy, &ev);
             handle_event(&ev);
         }
+        if (ui.quit)
+            break;
         {
             uint64_t now = now_ms();
 
