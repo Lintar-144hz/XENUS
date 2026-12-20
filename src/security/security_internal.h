@@ -1,6 +1,5 @@
 /*
- * XENUS Security Layer - internal helpers shared by the security sources.
- * Not installed; applications only see the public security.h header.
+ * XENUS Security Center - internal helpers (not installed).
  */
 #ifndef XENUS_SECURITY_INTERNAL_H
 #define XENUS_SECURITY_INTERNAL_H
@@ -10,20 +9,18 @@
 /* provided by src/api/event.c (monotonic ms) */
 uint32_t xenus_event_now_ms(void);
 
-/* owned by core.c */
-xenus_scan_stats_t *xenus__stats(void);
-void xenus__ensure(void);                 /* lazy, idempotent init */
-const char *xenus__last_exec_subject(void); /* subject of the last exec gate */
+/* store.c */
+int xenus__store_start(const char *dir, int persist);
+void xenus__store_stop(void);
+int xenus__store_save(void);
+const char *xenus__store_dir(void);
+int xenus__app_by_path(const char *path, xenus_security_app_t *out);
+int xenus__subject_caps(const char *subject, uint32_t *out);
+int xenus__subject_store_set(const char *subject, uint32_t caps);
+int xenus__subject_store_add(const char *subject, uint32_t add, int has_mode,
+                             uint32_t mask);
 
-/* hooks implemented in scanner.c and driven by core.c */
-int xenus__scanner_init(const char *db_dir);
-void xenus__scanner_shutdown(void);
-int xenus__scanner_reload(void);
-int xenus__scanner_set_mode(int mode);
-int xenus__scanner_watch_dir(const char *dir);
-void xenus__scanner_watch_stop(void);
-int xenus__scanner_watch_fd(void);
-int xenus__scanner_pump(void);
-int xenus__scanner_pending(void);
+/* core.c */
+void xenus__ensure(void);
 
 #endif /* XENUS_SECURITY_INTERNAL_H */

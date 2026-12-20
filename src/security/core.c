@@ -1,13 +1,14 @@
-#define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE
 /*
- * XENUS Security Layer - core: lifecycle, path validation, trust state,
- * statistics and the plugin gate.
+ * XENUS Security Center - core: lifecycle, protection status, plugin gate
+ * and exec gate.  Every decision defaults to DENY; only verified kernel
+ * mechanisms may reduce it to RESTRICT/SANDBOX.
  */
-#include <xenus/plugin.h>
 #include <xenus/security.h>
 
 #include "security_internal.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,44 +17,15 @@
 
 static int inited;
 static int initing;
-static char db_dir[512];
-static xenus_scan_stats_t stats;
 
-typedef struct {
-    int used;
-    char path[XENUS_PATH_MAX];
-    int trust;                      /* xenus_trust_t */
-} trust_entry_t;
-
-static trust_entry_t trust_table[XENUS_TRUST_MAX];
-
-xenus_scan_stats_t *xenus__stats(void)
+void xenus__ensure(void)
 {
-    return &stats;
-}
-
-/* ------------------------------------------------------------ lifecycle -- */
-
-static void resolve_default_dir(char *out, size_t out_len)
-{
-    const char *env = getenv("XENUS_SECURITY_DIR");
-    const char *home = getenv("HOME");
-
-    if (env && *env) {
-        snprintf(out, out_len, "%.*s", (int)(out_len - 1), env);
+    if (inited || initing)
         return;
-    }
-    if (home && *home) {
-        char probe[400];
-
-        snprintf(probe, sizeof(probe), "%.*s/.config/xenus/security",
-                 (int)(sizeof(probe) - 24), home);
-        if (access(probe, F_OK) == 0) {
-            snprintf(out, out_len, "%.*s", (int)(out_len - 1), probe);
-            return;
-        }
-    }
-    snprintf(out, out_len, "%s", "/etc/xenus/security");
+    initing = 1;
+    (void)xenus__store_start(NULL, 0);
+    inited = 1;
+    initing = 0;
 }
 
 int xenus_security_init(const char *dir)
@@ -61,259 +33,178 @@ int xenus_security_init(const char *dir)
     if (initing)
         return XENUS_ERR_STATE;
     initing = 1;
-    if (dir && *dir)
-        snprintf(db_dir, sizeof(db_dir), "%.*s",
-                 (int)(sizeof(db_dir) - 1), dir);
-    else if (!db_dir[0])
-        resolve_default_dir(db_dir, sizeof(db_dir));
-
-    memset(&stats, 0, sizeof(stats));
-    if (!inited) {
-        memset(trust_table, 0, sizeof(trust_table));
-        inited = 1;
-    }
+    (void)xenus__store_start(dir, 1);
+    inited = 1;
     initing = 0;
-    xenus__scanner_init(db_dir);       /* DB load (inited already set above) */
-
-    {
-        const char *m = getenv("XENUS_SCAN_MODE");
-
-        if (m && *m) {
-            if (strcmp(m, "always-on") == 0 || strcmp(m, "always") == 0 ||
-                strcmp(m, "1") == 0)
-                xenus_security_set_scan_mode(XENUS_SCAN_ALWAYS_ON);
-            else if (strcmp(m, "off") == 0 || strcmp(m, "0") == 0)
-                xenus_security_set_scan_mode(XENUS_SCAN_OFF);
-            else
-                xenus_security_set_scan_mode(XENUS_SCAN_PASSIVE);
-        }
-    }
+    (void)xenus_security_features(NULL);
     return XENUS_OK;
-}
-
-void xenus__ensure(void)
-{
-    if (inited || initing)
-        return;
-    xenus_security_init(NULL);
 }
 
 void xenus_security_shutdown(void)
 {
     if (!inited)
         return;
-    xenus__scanner_shutdown();
-    memset(trust_table, 0, sizeof(trust_table));
-    memset(&stats, 0, sizeof(stats));
-    db_dir[0] = '\0';
+    xenus__store_stop();
+    xenus_audit_clear();
     inited = 0;
 }
 
-const char *xenus_security_db_dir(void)
+const char *xenus_security_dir(void)
 {
     xenus__ensure();
-    return db_dir;
+    return xenus__store_dir();
 }
 
-int xenus_security_reload_db(void)
+/* ------------------------------------------------------------- status -- */
+
+static int restrict_ready(const xenus_security_features_t *f)
 {
-    xenus__ensure();
-    return xenus__scanner_reload();
+    return f->no_new_privs == XENUS_FEATURE_AVAILABLE &&
+           f->rlimit == XENUS_FEATURE_AVAILABLE;
 }
 
-/* ---------------------------------------------------------- path safety -- */
-
-int xenus_path_is_safe(const char *path)
+static int full_ready(const xenus_security_features_t *f)
 {
-    size_t len;
-    size_t i;
-
-    if (!path || !*path)
-        return XENUS_ERR_ARG;
-    len = strlen(path);
-    if (len >= XENUS_PATH_MAX)
-        return XENUS_ERR_ARG;
-    if (path[0] != '/')                 /* absolute only: no relative tricks */
-        return XENUS_ERR_ARG;
-
-    for (i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)path[i];
-
-        if (c < 0x20 || c == 0x7f)      /* control characters */
-            return XENUS_ERR_ARG;
-    }
-    /* no ".." component anywhere */
-    for (i = 0; i + 1 < len; i++) {
-        if (path[i] == '.' && path[i + 1] == '.' &&
-            (i == 0 || path[i - 1] == '/') &&
-            (i + 2 >= len || path[i + 2] == '/' || path[i + 2] == '\0'))
-            return XENUS_ERR;
-    }
-    return XENUS_OK;
+    return restrict_ready(f) && f->seccomp == XENUS_FEATURE_AVAILABLE;
 }
 
-/* ---------------------------------------------------------------- trust -- */
-
-static trust_entry_t *trust_slot(const char *path)
+int xenus_security_status(xenus_security_status_t *out)
 {
-    int free_slot = -1;
+    xenus_security_features_t f;
+    int score = 30;                 /* access-control gate + audit ring */
     int i;
+    int n = xenus_security_app_count();
 
-    for (i = 0; i < XENUS_TRUST_MAX; i++) {
-        if (!trust_table[i].used) {
-            if (free_slot < 0)
-                free_slot = i;
+    if (!out)
+        return XENUS_ERR_ARG;
+    xenus__ensure();
+    memset(out, 0, sizeof(*out));
+    (void)xenus_security_features(&f);
+
+    if (f.no_new_privs == XENUS_FEATURE_AVAILABLE)
+        score += 10;
+    if (f.rlimit == XENUS_FEATURE_AVAILABLE)
+        score += 10;
+    if (f.seccomp == XENUS_FEATURE_AVAILABLE)
+        score += 20;
+    if (f.fs == XENUS_FEATURE_AVAILABLE)
+        score += 10;
+    if (f.fs_permissions == XENUS_FEATURE_AVAILABLE)
+        score += 10;
+    if (f.uid_gid == XENUS_FEATURE_AVAILABLE)
+        score += 5;
+    if (f.apparmor_enforced)
+        score += 5;
+    if (score > 100)
+        score = 100;
+    out->score = score;
+    out->policy_active = f.policy_active;
+    out->sandbox_ready = restrict_ready(&f);
+    out->audit_events = xenus_audit_count();
+    for (i = 0; i < n; i++) {
+        xenus_security_app_t app;
+
+        if (xenus_security_app_get(i, &app) != XENUS_OK)
             continue;
-        }
-        if (strcmp(trust_table[i].path, path) == 0)
-            return &trust_table[i];
+        out->tracked_apps++;
+        if (app.trust == XENUS_TRUST_TRUSTED)
+            out->trusted_apps++;
+        else if (app.trust == XENUS_TRUST_BLOCKED)
+            out->blocked_apps++;
     }
-    if (free_slot < 0)
-        return NULL;
-    trust_table[free_slot].used = 1;
-    snprintf(trust_table[free_slot].path, sizeof(trust_table[free_slot].path),
-             "%.*s", XENUS_PATH_MAX - 1, path);
-    trust_table[free_slot].trust = XENUS_TRUST_UNKNOWN;
-    return &trust_table[free_slot];
-}
+    if (score >= 85)
+        snprintf(out->headline, sizeof(out->headline), "Protected");
+    else if (score >= 60)
+        snprintf(out->headline, sizeof(out->headline), "Protected (limited)");
+    else if (score >= 40)
+        snprintf(out->headline, sizeof(out->headline), "Basic protection");
+    else
+        snprintf(out->headline, sizeof(out->headline), "Limited protection");
 
-int xenus_trust_get(const char *path)
-{
-    int i;
-
-    if (xenus_path_is_safe(path) != XENUS_OK)
-        return XENUS_TRUST_UNKNOWN;
-    for (i = 0; i < XENUS_TRUST_MAX; i++) {
-        if (trust_table[i].used && strcmp(trust_table[i].path, path) == 0)
-            return trust_table[i].trust;
-    }
-    return XENUS_TRUST_UNKNOWN;
-}
-
-int xenus_trust_set(const char *path, int trust)
-{
-    trust_entry_t *e;
-
-    if (xenus_path_is_safe(path) != XENUS_OK)
-        return XENUS_ERR_ARG;
-    if (trust != XENUS_TRUST_TRUSTED && trust != XENUS_TRUST_UNTRUSTED &&
-        trust != XENUS_TRUST_BLOCKED && trust != XENUS_TRUST_UNKNOWN)
-        return XENUS_ERR_ARG;
-    e = trust_slot(path);
-    if (!e)
-        return XENUS_ERR_FULL;
-    e->trust = trust;
+    snprintf(out->detail, sizeof(out->detail),
+             "Access control + audit active. Sandbox %s; seccomp %s; "
+             "AppArmor %s; fs permissions %s; UID/GID %s%s%s",
+             xenus_feature_state_name(f.sandbox),
+             xenus_feature_state_name(f.seccomp),
+             f.apparmor_enforced ? "confined"
+             : f.apparmor == XENUS_FEATURE_AVAILABLE ? "supported (no profile)"
+                                                    : "unavailable",
+             xenus_feature_state_name(f.fs_permissions),
+             xenus_feature_state_name(f.uid_gid),
+             f.proot ? "; PRoot" : "",
+             f.android ? "; Android" : "");
     return XENUS_OK;
 }
 
-int xenus_trust_forget(const char *path)
+int xenus_security_is_protected(void)
 {
-    int i;
+    xenus_security_status_t st;
 
-    if (xenus_path_is_safe(path) != XENUS_OK)
-        return XENUS_ERR_ARG;
-    for (i = 0; i < XENUS_TRUST_MAX; i++) {
-        if (trust_table[i].used && strcmp(trust_table[i].path, path) == 0) {
-            memset(&trust_table[i], 0, sizeof(trust_table[i]));
-            return XENUS_OK;
-        }
-    }
-    return XENUS_ERR_NOT_FOUND;
+    if (xenus_security_status(&st) != XENUS_OK)
+        return 0;
+    return st.score >= 50;
 }
 
 /* --------------------------------------------------------- plugin gate -- */
 
-/*
- * Required order (docs/SECURITY.md):
- *   path validation -> scan -> trust -> policy -> capability setup (manager)
- *   -> sandbox/process decision -> ABI validation (loader) -> init.
- *
- * In-process dlopen of native code is TRUSTED-ONLY: constructors and init
- * run inside the XENUS process, so there is no isolation to claim.  Loading
- * an untrusted plugin requires the explicit unsafe policy override, and
- * even then it gets no capabilities (manager.c).
- */
-int xenus_security_check_plugin(const char *path, xenus_scan_result_t *result)
+static void set_reason(char *reason, size_t len, const char *text)
 {
-    xenus_scan_result_t local;
-    xenus_scan_result_t *out = result ? result : &local;
-    xenus_decision_t dec;
+    if (reason && len)
+        snprintf(reason, len, "%s", text ? text : "");
+}
+
+int xenus_security_check_plugin(const char *path, char *reason,
+                                size_t reason_len)
+{
+    struct stat st;
     int trust;
-    char subject[80];
 
-    memset(out, 0, sizeof(*out));
-    out->status = XENUS_THREAT_UNKNOWN;
-    out->trust = XENUS_TRUST_UNKNOWN;
+    set_reason(reason, reason_len, "rejected");
     xenus__ensure();
-
-    snprintf(subject, sizeof(subject), "%.*s",
-             (int)(sizeof(subject) - 1), path ? path : "-");
-
-    if (!path || !*path || xenus_path_is_safe(path) != XENUS_OK) {
-        xenus__stats()->rejected_plugins++;
-        xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, subject, 90,
-                       "unsafe plugin path");
+    if (xenus_path_is_safe(path) != XENUS_OK) {
+        xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, path ? path : "-", 90,
+                        "unsafe plugin path");
+        set_reason(reason, reason_len, "unsafe plugin path");
         return XENUS_ERR;
     }
-
-    /* scan (no-op when the mode is OFF: trust + policy still apply) */
-    {
-        int st = xenus_scan_file(path, out);
-
-        if (st != XENUS_OK && st != XENUS_ERR_STATE) {
-            xenus__stats()->rejected_plugins++;
-            xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, subject, 0,
-                           "plugin path unusable");
-            return XENUS_ERR;
-        }
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+        xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, path, 80,
+                        "plugin is not a regular file");
+        set_reason(reason, reason_len, "plugin is not a regular file");
+        return XENUS_ERR;
     }
-
-    /* trust: in-process native code requires TRUSTED */
     trust = xenus_trust_get(path);
-    out->trust = (int16_t)trust;
     if (trust == XENUS_TRUST_BLOCKED) {
-        xenus__stats()->rejected_plugins++;
-        xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, subject, 100,
-                       "plugin explicitly blocked");
+        xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, path, 100,
+                        "plugin is blocked");
+        set_reason(reason, reason_len, "plugin is blocked");
         return XENUS_ERR;
     }
     if (trust != XENUS_TRUST_TRUSTED) {
-        if (xenus_policy_get(XENUS_POL_REQUIRE_TRUSTED_PLUGINS)) {
-            xenus__stats()->rejected_plugins++;
-            xenus__stats()->denied++;
-            xenus_audit_log(XENUS_AUDIT_TRUST_REQUIRED, subject, 80,
-                           "plugin is not trusted");
+        int require = xenus_policy_get(XENUS_POL_REQUIRE_TRUSTED_PLUGINS);
+        int allow = xenus_policy_get(XENUS_POL_ALLOW_UNTRUSTED_PLUGINS);
+
+        if (require || !allow) {
+            xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, path, 80,
+                            "untrusted plugin rejected");
+            xenus_audit_log(XENUS_AUDIT_TRUST_REQUIRED, path, 80,
+                            "in-process load requires TRUSTED");
+            set_reason(reason, reason_len,
+                       "in-process plugin load requires TRUSTED");
             return XENUS_ERR;
         }
-        if (!xenus_policy_get(XENUS_POL_ALLOW_UNTRUSTED_PLUGINS)) {
-            xenus__stats()->rejected_plugins++;
-            xenus__stats()->denied++;
-            xenus_audit_log(XENUS_AUDIT_TRUST_REQUIRED, subject, 80,
-                           "in-process load requires TRUSTED");
-            return XENUS_ERR;
-        }
-        /* explicit unsafe override: runs untrusted native code in-process */
-        xenus_audit_log(XENUS_AUDIT_POLICY_FALLBACK, subject, 60,
-                       "untrusted plugin allowed by policy");
+        xenus_audit_log(XENUS_AUDIT_PERMISSION_CHANGED, path, 60,
+                        "untrusted plugin allowed by policy");
+    } else {
+        xenus_audit_log(XENUS_AUDIT_PLUGIN_TRUSTED, path, 0,
+                        "trust check ok");
     }
-
-    /* scanner/policy decision (fail-closed on error) */
-    if (xenus_security_decide(out, &dec) != XENUS_OK || dec == XENUS_DECIDE_DENY) {
-        xenus__stats()->rejected_plugins++;
-        xenus__stats()->denied++;
-        xenus_audit_log(XENUS_AUDIT_PLUGIN_REJECTED, subject, out->risk,
-                       "plugin failed the policy gate");
-        return XENUS_ERR;
-    }
-
-    if (trust == XENUS_TRUST_TRUSTED)
-        xenus_audit_log(XENUS_AUDIT_PLUGIN_TRUSTED, path, 0, "trust check ok");
+    set_reason(reason, reason_len, "ok");
     return XENUS_OK;
 }
 
 /* ----------------------------------------------------------- exec gate -- */
 
-/* subject of the most recent xenus_security_gate_exec() call (for spawn) */
 static char last_exec_subject[XENUS_PATH_MAX];
 
 const char *xenus__last_exec_subject(void)
@@ -321,10 +212,6 @@ const char *xenus__last_exec_subject(void)
     return last_exec_subject;
 }
 
-/*
- * First executable word of a command: skips spaces, honours quotes and
- * skips leading VAR=value assignments.  Returns 0 when nothing is found.
- */
 static int first_word(const char *cmd, char *out, size_t out_len)
 {
     const char *p = cmd;
@@ -365,7 +252,6 @@ static int first_word(const char *cmd, char *out, size_t out_len)
         out[n] = '\0';
         if (n == 0)
             break;
-        /* NAME=value in front of the real command: skip this word */
         {
             const char *q = start;
 
@@ -380,10 +266,6 @@ static int first_word(const char *cmd, char *out, size_t out_len)
     return 0;
 }
 
-/* absolute/relative path or $PATH lookup -> canonical path, 0 when unknown.
- * realpath() needs a PATH_MAX-capable buffer (FORTIFY aborts otherwise),
- * so resolve on the heap and copy back bounded; over-long results are
- * treated as unresolvable (fail-closed restricted fallback). */
 static int copy_resolved(char *out, size_t out_len, char *rp)
 {
     size_t n;
@@ -407,17 +289,15 @@ static int resolve_target(const char *word, char *out, size_t out_len)
 
     if (!word || !*word || !out || out_len == 0)
         return 0;
-
     if (strchr(word, '/')) {
         if (copy_resolved(out, out_len, realpath(word, NULL)))
             return 1;
         if (word[0] == '/' && strlen(word) < out_len) {
             snprintf(out, out_len, "%s", word);
-            return 1;                   /* best effort for missing files */
+            return 1;
         }
         return 0;
     }
-
     path_env = getenv("PATH");
     if (!path_env || !*path_env)
         path_env = "/usr/local/bin:/usr/bin:/bin";
@@ -429,7 +309,8 @@ static int resolve_target(const char *word, char *out, size_t out_len)
             int w = snprintf(cand, sizeof(cand), "%.*s/%s",
                              (int)dlen, path_env, word);
 
-            if (w > 0 && (size_t)w < sizeof(cand) && access(cand, X_OK) == 0) {
+            if (w > 0 && (size_t)w < sizeof(cand) &&
+                access(cand, X_OK) == 0) {
                 if (copy_resolved(out, out_len, realpath(cand, NULL)))
                     return 1;
                 snprintf(out, out_len, "%s", cand);
@@ -443,23 +324,57 @@ static int resolve_target(const char *word, char *out, size_t out_len)
     return 0;
 }
 
-/*
- * Policy gate for spawning a command: resolve -> scan -> trust -> decide.
- * Fail-closed: any error keeps *out = XENUS_DECIDE_DENY.  Audits DENY and
- * unresolved-target fallbacks here; ALLOW/RESTRICT/SANDBOX outcomes are
- * audited by spawn() once the child verified its restrictions.
- */
 static int command_requires_shell(const char *cmd)
 {
     static const char meta[] = "|&;<>()$`\\\"'*?[]{}~!\n=";
+
     return cmd && strpbrk(cmd, meta) != NULL;
+}
+
+static int system_path(const char *path)
+{
+    static const char *const prefixes[] = {
+        "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/lib/",
+        "/usr/libexec/", "/lib/", "/lib64/", "/usr/local/bin/", NULL
+    };
+    int i;
+
+    for (i = 0; prefixes[i]; i++) {
+        if (strncmp(path, prefixes[i], strlen(prefixes[i])) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int system_trusted(const char *path)
+{
+    struct stat st;
+
+    if (!system_path(path))
+        return 0;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        return 0;
+    if (st.st_uid != 0)
+        return 0;
+    if (st.st_mode & (S_IWGRP | S_IWOTH))
+        return 0;
+    return 1;
+}
+
+static int deny_exec(const char *subject, int risk, const char *detail)
+{
+    xenus_audit_log(XENUS_AUDIT_PROCESS_BLOCKED, subject, risk, detail);
+    return XENUS_OK;
 }
 
 int xenus_security_gate_exec(const char *cmd, xenus_decision_t *out)
 {
     char word[XENUS_PATH_MAX];
     char target[XENUS_PATH_MAX];
-    xenus_scan_result_t r;
+    xenus_security_features_t f;
+    xenus_security_app_t app;
+    int have_app;
+    int trust;
     int have_target;
     int have_word;
 
@@ -469,158 +384,55 @@ int xenus_security_gate_exec(const char *cmd, xenus_decision_t *out)
     if (!cmd || !*cmd)
         return XENUS_ERR_ARG;
     xenus__ensure();
-    {
-        xenus_security_features_t f;
+    (void)xenus_security_features(&f);
 
-        xenus_security_features(&f);     /* probe once, reuse in children */
-        (void)f;
-    }
-
+    last_exec_subject[0] = '\0';
     have_word = first_word(cmd, word, sizeof(word));
-    have_target = have_word &&
-                  resolve_target(word, target, sizeof(target));
-    if (have_target)
-        snprintf(last_exec_subject, sizeof(last_exec_subject), "%.*s",
-                 (int)(sizeof(last_exec_subject) - 1), target);
-    else if (have_word)
-        snprintf(last_exec_subject, sizeof(last_exec_subject), "%.*s",
-                 (int)(sizeof(last_exec_subject) - 1), word);
-    else
-        snprintf(last_exec_subject, sizeof(last_exec_subject), "-");
+    have_target = have_word && resolve_target(word, target, sizeof(target));
 
-    if (command_requires_shell(cmd)) {
-        *out = XENUS_DECIDE_DENY;
-        xenus__stats()->denied++;
-        xenus_audit_log(XENUS_AUDIT_PROCESS_BLOCKED,
-                        last_exec_subject, 95,
-                        "shell command requires dedicated security validation");
+    if (!have_word || command_requires_shell(cmd)) {
+        snprintf(last_exec_subject, sizeof(last_exec_subject), "%.*s",
+                 (int)(sizeof(last_exec_subject) - 1),
+                 have_word ? word : "-");
+        return deny_exec(last_exec_subject, 95,
+                         "shell command requires dedicated validation");
+    }
+    snprintf(last_exec_subject, sizeof(last_exec_subject), "%.*s",
+             (int)(sizeof(last_exec_subject) - 1),
+             have_target ? target : word);
+    if (!have_target)
+        return deny_exec(last_exec_subject, 70, "target not resolvable");
+
+    have_app = xenus__app_by_path(target, &app) == XENUS_OK;
+    trust = have_app ? app.trust : XENUS_TRUST_UNKNOWN;
+
+    if (have_app && trust == XENUS_TRUST_BLOCKED)
+        return deny_exec(target, 95, "application trust is blocked");
+    if (have_app && !(app.caps & XENUS_CAP_FS_EXEC))
+        return deny_exec(target, 90, "fs.exec permission not granted");
+
+    if (trust == XENUS_TRUST_TRUSTED) {
+        *out = XENUS_DECIDE_ALLOW;
         return XENUS_OK;
     }
-
-    if (!have_target) {
-        /* unknown target: policy default = restricted execution */
+    if (trust == XENUS_TRUST_UNKNOWN && system_trusted(target)) {
+        *out = XENUS_DECIDE_ALLOW;
+        return XENUS_OK;
+    }
+    if (trust == XENUS_TRUST_UNKNOWN &&
+        xenus_policy_get(XENUS_POL_DENY_UNTRUSTED_EXEC)) {
+        return deny_exec(target, 80, "untrusted executables are denied");
+    }
+    if (trust == XENUS_TRUST_UNTRUSTED && full_ready(&f)) {
+        *out = XENUS_DECIDE_SANDBOX;
+        return XENUS_OK;
+    }
+    if (restrict_ready(&f)) {
         *out = XENUS_DECIDE_RESTRICT;
-        xenus_audit_log(XENUS_AUDIT_POLICY_FALLBACK, last_exec_subject, 40,
-                       "target not resolvable, restricting");
         return XENUS_OK;
     }
-
-    memset(&r, 0, sizeof(r));
-    r.status = XENUS_THREAT_UNKNOWN;
-    r.trust = XENUS_TRUST_UNKNOWN;
-    r.hash_status = XENUS_HASH_NOT_COMPUTED;
-    {
-        int st = xenus_scan_file(target, &r);
-
-        if (st == XENUS_ERR_STATE) {
-            /* scanner off: trust + policy still decide, never "safe" */
-            r.status = XENUS_THREAT_UNKNOWN;
-            r.trust = (int16_t)xenus_trust_get(target);
-            r.hash_status = XENUS_HASH_SKIPPED;
-            snprintf(r.detail, sizeof(r.detail), "scanner off");
-        } else if (st != XENUS_OK) {
-            xenus__stats()->denied++;
-            xenus_audit_log(XENUS_AUDIT_PROCESS_BLOCKED, last_exec_subject, 95,
-                           "scan failed");
-            return XENUS_OK;             /* DENY (fail-closed) */
-        }
-    }
-
-    if (xenus_security_decide(&r, out) != XENUS_OK) {
-        *out = XENUS_DECIDE_DENY;
-        xenus__stats()->denied++;
-        xenus_audit_log(XENUS_AUDIT_PROCESS_BLOCKED, last_exec_subject, 95,
-                       "decision failed");
-        return XENUS_OK;
-    }
-
-    if (*out == XENUS_DECIDE_DENY) {
-        xenus_security_features_t f;
-
-        xenus_security_features(&f);
-        xenus__stats()->denied++;
-        if (f.sandbox == XENUS_FEATURE_UNAVAILABLE &&
-            (r.trust == XENUS_TRUST_UNTRUSTED ||
-             r.status == XENUS_THREAT_SUSPICIOUS)) {
-            xenus_audit_log(XENUS_AUDIT_SECURITY_FEATURE_UNAVAILABLE,
-                           last_exec_subject, 80,
-                           "sandbox unavailable, refusing target");
-        }
-        xenus_audit_log(XENUS_AUDIT_PROCESS_BLOCKED, last_exec_subject,
-                       r.risk ? r.risk : 95, "blocked by policy");
-    }
-    return XENUS_OK;
-}
-
-/* ------------------------------------------------------------ monitoring -- */
-
-int xenus_security_watch_dir(const char *dir)
-{
-    xenus__ensure();
-    return xenus__scanner_watch_dir(dir);
-}
-
-int xenus_security_watch_defaults(void)
-{
-    const char *sep;
-    const char *p;
-
-    xenus__ensure();
-    if (xenus_security_get_scan_mode() != XENUS_SCAN_ALWAYS_ON)
-        return XENUS_ERR_STATE;
-
-    xenus_security_watch_dir(db_dir);
-
-    p = xenus_plugins_search_path();
-    while (p && *p) {
-        char dir[XENUS_PATH_MAX];
-        size_t dlen;
-
-        sep = strchr(p, ':');
-        dlen = sep ? (size_t)(sep - p) : strlen(p);
-        if (dlen > 0 && dlen < sizeof(dir)) {
-            memcpy(dir, p, dlen);
-            dir[dlen] = '\0';
-            xenus_security_watch_dir(dir);
-        }
-        if (!sep)
-            break;
-        p = sep + 1;
-    }
-    return XENUS_OK;
-}
-
-void xenus_security_watch_stop(void)
-{
-    xenus__scanner_watch_stop();
-}
-
-int xenus_security_watch_fd(void)
-{
-    if (!inited || xenus_security_get_scan_mode() != XENUS_SCAN_ALWAYS_ON)
-        return -1;
-    return xenus__scanner_watch_fd();
-}
-
-int xenus_security_pump(void)
-{
-    if (!inited || xenus_security_get_scan_mode() != XENUS_SCAN_ALWAYS_ON)
-        return XENUS_ERR_STATE;
-    return xenus__scanner_pump();
-}
-
-int xenus_security_pending(void)
-{
-    if (!inited || xenus_security_get_scan_mode() != XENUS_SCAN_ALWAYS_ON)
-        return 0;
-    return xenus__scanner_pending();
-}
-
-/* ---------------------------------------------------------------- stats -- */
-
-void xenus_security_stats(xenus_scan_stats_t *out)
-{
-    if (!out)
-        return;
-    *out = stats;
+    xenus_audit_log(XENUS_AUDIT_FEATURE_UNAVAILABLE, target, 80,
+                    "no verified sandbox mechanism for untrusted target");
+    return deny_exec(target, 90,
+                     "untrusted target denied: no sandbox mechanism");
 }

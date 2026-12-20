@@ -201,6 +201,7 @@ void spawn(const char *cmd)
     pid_t pid;
     xenus_decision_t dec = XENUS_DECIDE_DENY;
     int pfd[2] = { -1, -1 };
+    char app_subject[64] = "";
     const char *subject;
 
     if (!cmd || !*cmd)
@@ -208,10 +209,13 @@ void spawn(const char *cmd)
 
     run_cmd = spawn_xterm_theme(cmd, themed_cmd, sizeof(themed_cmd));
 
-    /* policy gate: logs DENY / POLICY_FALLBACK / FEATURE_UNAVAILABLE */
+    /* access-control gate: logs DENY / FEATURE_UNAVAILABLE */
     if (xenus_security_gate_exec(run_cmd, &dec) != XENUS_OK)
         dec = XENUS_DECIDE_DENY;
     subject = xenus__last_exec_subject();
+    if (dec != XENUS_DECIDE_DENY)
+        (void)xenus_security_register_app(run_cmd, NULL, app_subject,
+                                          sizeof(app_subject));
     if (dec == XENUS_DECIDE_DENY) {
         log_msg("spawn: blocked by security policy (%s)", subject);
         return;

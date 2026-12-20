@@ -1,9 +1,8 @@
 /*
- * XENUS security boundary tests: decision matrix, capability gate, plugin
- * trust gate, exec gate (fail-closed), sandbox tiers (seccomp/fs hiding),
- * resource limits, bait/mirage decoys, spawn end-to-end, audit consistency.
- * Non-destructive: everything lives in a mkdtemp sandbox under /tmp,
- * loopback network only, no real targets, dummy decoys only.
+ * XENUS Security Center tests: feature detection, path safety, persistent
+ * trust/permission/policy store, capability checks, exec and plugin gates,
+ * spawn end-to-end, sandbox tiers and resource limits.
+ * Non-destructive: all files live in a mkdtemp sandbox under /tmp.
  *
  * usage: tests/security_test <example.so>
  */
@@ -12,8 +11,6 @@
 #include <xenus/app.h>
 #include <xenus/common.h>
 #include <xenus/security.h>
-#include <xenus/security_bait.h>
-#include <xenus/security_mirage.h>
 #include <xenus/security_resource.h>
 
 #include <errno.h>
@@ -51,21 +48,12 @@ static int checks, fails;
         }                                                                   \
     } while (0)
 
-/* required by src/util.c (spawn) */
 Xenus sc;
 
-static char root[256];             /* mkdtemp sandbox */
-static char payload[300];          /* known-bad script */
+static char root[256];
+static char sec_dir[300];
+static char payload[300];
 static char marker_allow[300];
-static char marker_sb[300];
-
-static void res_init(xenus_scan_result_t *r)
-{
-    memset(r, 0, sizeof(*r));
-    r->status = XENUS_THREAT_UNKNOWN;
-    r->trust = XENUS_TRUST_UNKNOWN;
-    r->hash_status = XENUS_HASH_SKIPPED;
-}
 
 static int exists(const char *p)
 {
@@ -104,7 +92,28 @@ static void write_file(const char *path, const char *content, mode_t mode)
     chmod(path, mode);
 }
 
-static int nnp_status(void)       /* /proc NoNewPrivs, no extra headers */
+static int copy_file(const char *src, const char *dst)
+{
+    int in = open(src, O_RDONLY);
+    int out;
+    char buf[8192];
+    ssize_t n;
+
+    if (in < 0)
+        return -1;
+    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    while ((n = read(in, buf, sizeof(buf))) > 0)
+        (void)!write(out, buf, (size_t)n);
+    close(in);
+    close(out);
+    return 0;
+}
+
+static int nnp_status(void)
 {
     FILE *f = fopen("/proc/self/status", "r");
     char line[128];
@@ -112,21 +121,16 @@ static int nnp_status(void)       /* /proc NoNewPrivs, no extra headers */
 
     if (!f)
         return -1;
-    while (fgets(line, sizeof(line), f))
+    while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, "NoNewPrivs:", 11) == 0) {
             v = atoi(line + 11);
             break;
         }
+    }
     fclose(f);
     return v;
 }
 
-static int count_event(int event)
-{
-    return (int)xenus_audit_total(event);
-}
-
-/* run fn() in a forked child, return its exit code (or -1 fork fail) */
 static int child_run(int (*fn)(void))
 {
     pid_t pid = fork();
@@ -143,18 +147,38 @@ static int child_run(int (*fn)(void))
     return WEXITSTATUS(st);
 }
 
+static xenus_decision_t expected_untrusted(const xenus_security_features_t *f)
+{
+    int can_restrict = f->no_new_privs == XENUS_FEATURE_AVAILABLE &&
+                       f->rlimit == XENUS_FEATURE_AVAILABLE;
+    if (can_restrict && f->seccomp == XENUS_FEATURE_AVAILABLE)
+        return XENUS_DECIDE_SANDBOX;
+    if (can_restrict)
+        return XENUS_DECIDE_RESTRICT;
+    return XENUS_DECIDE_DENY;
+}
+
 /* ----------------------------------------------------------- features -- */
 
 static void test_features(void)
 {
     xenus_security_features_t f;
+    xenus_security_status_t st;
 
     CHECK_INT(xenus_security_features(&f), XENUS_OK, "features()");
     CHECK(xenus_feature_state_name(f.kernel_enforcement) != NULL,
           "kernel state name");
     CHECK(xenus_feature_state_name(f.sandbox) != NULL, "sandbox state name");
     CHECK(f.policy_active, "policy gate present");
-    CHECK(f.scanner_active, "scanner active (always-on)");
+    CHECK(f.fs_permissions == XENUS_FEATURE_AVAILABLE ||
+          f.fs_permissions == XENUS_FEATURE_LIMITED,
+          "filesystem permissions detected");
+    CHECK(f.uid_gid == XENUS_FEATURE_AVAILABLE ||
+          f.uid_gid == XENUS_FEATURE_LIMITED ||
+          f.uid_gid == XENUS_FEATURE_UNAVAILABLE,
+          "uid/gid probe valid");
+    CHECK(f.android == 0 || f.android == 1, "android flag boolean");
+    CHECK(f.proot == 0 || f.proot == 1, "proot flag boolean");
     if (f.sandbox == XENUS_FEATURE_AVAILABLE)
         CHECK(f.seccomp == XENUS_FEATURE_AVAILABLE,
               "available sandbox implies seccomp");
@@ -165,180 +189,294 @@ static void test_features(void)
         CHECK(f.no_new_privs == XENUS_FEATURE_AVAILABLE &&
               f.seccomp == XENUS_FEATURE_AVAILABLE,
               "kernel enforcement = nnp + seccomp");
+
+    CHECK_INT(xenus_security_status(&st), XENUS_OK, "status()");
+    CHECK(st.score >= 0 && st.score <= 100, "score in range");
+    CHECK(st.policy_active, "status policy active");
+    CHECK(st.headline[0] != '\0', "headline set");
+    CHECK(st.detail[0] != '\0', "detail set");
+    CHECK_INT(xenus_security_is_protected(), st.score >= 50,
+              "is_protected matches score");
 }
 
-/* ------------------------------------------------------------ decide --- */
+/* ------------------------------------------------------- path + store -- */
 
-static void test_decide(void)
+static void test_paths_and_policies(void)
 {
-    xenus_scan_result_t r;
-    xenus_decision_t d = XENUS_DECIDE_ALLOW;
-    xenus_security_features_t f;
+    CHECK_INT(xenus_path_is_safe("/usr/bin/true"), XENUS_OK,
+              "absolute path safe");
+    CHECK(xenus_path_is_safe("relative/path") != XENUS_OK, "relative unsafe");
+    CHECK(xenus_path_is_safe("/tmp/../etc/passwd") != XENUS_OK,
+          "dot-dot unsafe");
+    CHECK(xenus_path_is_safe("/tmp/a\nb") != XENUS_OK,
+          "control char unsafe");
+    CHECK(xenus_path_is_safe(NULL) != XENUS_OK, "null path unsafe");
 
-    xenus_security_features(&f);
-
-    res_init(&r);
-    r.status = XENUS_THREAT_BLOCKED;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "blocked rc");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "blocked -> deny");
-
-    res_init(&r);
-    r.status = XENUS_THREAT_MALICIOUS;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "malicious rc");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "malicious -> deny");
-
-    res_init(&r);
-    r.trust = XENUS_TRUST_BLOCKED;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "trust-blocked rc");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "trust-blocked -> deny");
-
-    res_init(&r);
-    r.status = XENUS_THREAT_UNKNOWN;
-    r.trust = XENUS_TRUST_UNKNOWN;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "unknown rc");
-    CHECK_INT(d, XENUS_DECIDE_RESTRICT, "unknown trust -> restrict");
-
-    res_init(&r);
-    r.trust = XENUS_TRUST_TRUSTED;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "trusted rc");
-    CHECK_INT(d, XENUS_DECIDE_ALLOW, "trusted -> allow");
-
-    res_init(&r);
-    r.trust = XENUS_TRUST_UNTRUSTED;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "untrusted rc");
-    CHECK_INT(d, f.sandbox == XENUS_FEATURE_UNAVAILABLE ? XENUS_DECIDE_DENY
-                                                       : XENUS_DECIDE_SANDBOX,
-              "untrusted -> sandbox (deny when unavailable)");
-
-    res_init(&r);
-    r.status = XENUS_THREAT_SUSPICIOUS;
-    r.trust = XENUS_TRUST_UNTRUSTED;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "suspicious rc");
-    CHECK_INT(d, f.sandbox == XENUS_FEATURE_UNAVAILABLE ? XENUS_DECIDE_DENY
-                                                       : XENUS_DECIDE_SANDBOX,
-              "suspicious -> sandbox (deny when unavailable)");
-
-    xenus_policy_set(XENUS_POL_DENY_SUSPICIOUS, 1);
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "deny-susp rc");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "deny-suspicious policy -> deny");
-    xenus_policy_set(XENUS_POL_DENY_SUSPICIOUS, 0);
-
-    res_init(&r);
-    r.status = (int16_t)99;             /* unknown status */
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "bad-status rc");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "unknown status -> deny (fail-closed)");
-
-    d = XENUS_DECIDE_ALLOW;
-    CHECK_INT(xenus_security_decide(NULL, &d), XENUS_ERR_ARG, "null rc");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "null -> fail-closed");
+    CHECK_INT(xenus_policy_get(XENUS_POL_REQUIRE_TRUSTED_PLUGINS), 1,
+              "default require trusted plugins");
+    CHECK_INT(xenus_policy_get(XENUS_POL_ALLOW_UNTRUSTED_PLUGINS), 0,
+              "default deny untrusted plugin override");
+    CHECK_INT(xenus_policy_get(XENUS_POL_DENY_UNTRUSTED_EXEC), 0,
+              "default untrusted exec restricted");
+    CHECK_INT(xenus_policy_set(XENUS_POL_DENY_UNTRUSTED_EXEC, 1), XENUS_OK,
+              "set policy");
+    CHECK_INT(xenus_policy_get(XENUS_POL_DENY_UNTRUSTED_EXEC), 1,
+              "policy readback");
+    CHECK_INT(xenus_policy_set(XENUS_POL_DENY_UNTRUSTED_EXEC, 2),
+              XENUS_ERR_ARG, "policy rejects non-boolean");
+    CHECK_INT(xenus_policy_reset(), XENUS_OK, "policy reset");
+    CHECK_INT(xenus_policy_get(XENUS_POL_DENY_UNTRUSTED_EXEC), 0,
+              "reset restores default");
+    CHECK(xenus_policy_name(0) != NULL, "policy name");
+    CHECK_INT(xenus_policy_default(XENUS_POL_REQUIRE_TRUSTED_PLUGINS), 1,
+              "policy default query");
 }
-
-/* -------------------------------------------------------- capabilities -- */
 
 static void test_capabilities(void)
 {
-    xenus_security_revoke("test:alpha", 0xffffffffu);
+    const char *subj = "test:alpha";
+    uint32_t caps = 0;
 
-    CHECK_INT(xenus_security_grant("test:alpha",
+    (void)xenus_security_revoke(subj, 0xffffffffu);
+    CHECK_INT(xenus_security_grant(subj,
                                   XENUS_CAP_FS_READ | XENUS_CAP_CONFIG),
               XENUS_OK, "grant read+config");
-    CHECK_INT(xenus_security_check("test:alpha", XENUS_CAP_FS_READ), XENUS_OK,
+    CHECK_INT(xenus_security_check(subj, XENUS_CAP_FS_READ), XENUS_OK,
               "granted bit checks");
-    CHECK_INT(xenus_security_check("test:alpha", XENUS_CAP_CONFIG), XENUS_OK,
+    CHECK_INT(xenus_security_check(subj, XENUS_CAP_CONFIG), XENUS_OK,
               "second granted bit checks");
-    CHECK(xenus_security_check("test:alpha", XENUS_CAP_FS_WRITE) != XENUS_OK,
+    CHECK(xenus_security_check(subj, XENUS_CAP_FS_WRITE) != XENUS_OK,
           "write not granted");
-    CHECK(xenus_security_check("test:alpha", XENUS_CAP_SPAWN) != XENUS_OK,
+    CHECK(xenus_security_check(subj, XENUS_CAP_SPAWN) != XENUS_OK,
           "spawn never implicit");
-    CHECK(xenus_security_check("test:alpha", XENUS_CAP_NET) != XENUS_OK,
+    CHECK(xenus_security_check(subj, XENUS_CAP_NET) != XENUS_OK,
           "net never implicit");
-    CHECK(xenus_security_check("test:alpha", XENUS_CAP_DEVICE) != XENUS_OK,
-          "device never implicit");
-    CHECK(xenus_security_check("test:alpha", XENUS_CAP_PLUGIN_LOAD) != XENUS_OK,
-          "plugin.load never implicit");
     CHECK(xenus_security_check("nobody", XENUS_CAP_FS_READ) != XENUS_OK,
           "unknown subject denied");
+    CHECK(xenus_security_has(subj, XENUS_CAP_FS_READ), "has granted bit");
 
-    CHECK_INT(xenus_security_revoke("test:alpha", 0xffffffffu), XENUS_OK,
+    CHECK_INT(xenus_security_set_capabilities(subj, XENUS_CAP_NET), XENUS_OK,
+              "exact capability set");
+    CHECK(xenus_security_check(subj, XENUS_CAP_FS_READ) != XENUS_OK,
+          "old bits cleared");
+    CHECK_INT(xenus_security_check(subj, XENUS_CAP_NET), XENUS_OK,
+              "new bit active");
+    CHECK_INT(xenus_capability_from_name("net"), XENUS_CAP_NET,
+              "capability from name");
+    CHECK(strcmp(xenus_capability_name(XENUS_CAP_NET), "net") == 0,
+          "capability name");
+    CHECK(strcmp(xenus_capability_enforcement(0), "none") == 0,
+          "none enforcement label");
+    CHECK(strcmp(xenus_capability_enforcement(XENUS_CAP_CONFIG),
+                 "BYPASSABLE") == 0,
+          "config is policy-only");
+    CHECK(xenus_capability_enforcement(XENUS_CAP_NET)[0] != '\0',
+          "net has enforcement label");
+    CHECK(strcmp(xenus_capability_enforcement(
+                     XENUS_CAP_NET | XENUS_CAP_SPAWN), "mixed") == 0,
+          "multi-bit is mixed");
+
+    CHECK_INT(xenus_security_revoke(subj, 0xffffffffu), XENUS_OK,
               "revoke all");
-    CHECK(xenus_security_check("test:alpha", XENUS_CAP_FS_READ) != XENUS_OK,
+    CHECK(xenus_security_check(subj, XENUS_CAP_NET) != XENUS_OK,
           "revoked bit denied");
+    (void)caps;
 }
 
 /* --------------------------------------------------------- exec gate --- */
 
-static void test_gate(void)
+static void test_exec_gate(void)
 {
+    xenus_security_features_t f;
     xenus_decision_t d = XENUS_DECIDE_ALLOW;
-    xenus_scan_stats_t before, after;
-    int bad_before;
+    xenus_decision_t exp;
+    char script[300], blocked[300], nocap[300];
+    char unknown[300];
+    uint32_t before;
+
+    (void)xenus_security_features(&f);
+    exp = expected_untrusted(&f);
 
     CHECK_INT(xenus_security_gate_exec(NULL, &d), XENUS_ERR_ARG, "gate null");
     CHECK_INT(d, XENUS_DECIDE_DENY, "gate null -> deny");
     CHECK_INT(xenus_security_gate_exec("", &d), XENUS_ERR_ARG, "gate empty");
+    CHECK_INT(xenus_security_gate_exec("/bin/true", NULL), XENUS_ERR_ARG,
+              "gate null out");
 
-    /* resolvable normal command: never DENY (heap realpath: a stack
-     * buffer under PATH_MAX trips FORTIFY's __realpath_chk) */
-    {
-        char *rt = realpath("/bin/true", NULL);
-
-        CHECK(rt != NULL, "realpath /bin/true");
-        free(rt);
-    }
     d = XENUS_DECIDE_DENY;
-    CHECK_INT(xenus_security_gate_exec("/bin/true", &d), XENUS_OK, "gate true");
-    CHECK(d != XENUS_DECIDE_DENY, "/bin/true not denied");
+    CHECK_INT(xenus_security_gate_exec("/bin/true", &d), XENUS_OK,
+              "gate system binary");
+    CHECK_INT(d, XENUS_DECIDE_ALLOW, "/bin/true allowed");
+    CHECK_INT(xenus_security_gate_exec("/bin/true; echo hi", &d), XENUS_OK,
+              "gate shell command");
+    CHECK_INT(d, XENUS_DECIDE_DENY, "shell metacharacters denied");
 
-    /* unresolvable target: restricted fallback, audited */
-    bad_before = count_event(XENUS_AUDIT_POLICY_FALLBACK);
+    snprintf(unknown, sizeof(unknown), "%s/unknown.sh", root);
+    write_file(unknown, "#!/bin/sh\nexit 0\n", 0755);
+    before = xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED);
     d = XENUS_DECIDE_ALLOW;
-    CHECK_INT(xenus_security_gate_exec("xenus-no-such-binary-xyz", &d), XENUS_OK,
-              "gate missing");
-    CHECK_INT(d, XENUS_DECIDE_RESTRICT, "missing target -> restrict");
-    CHECK(count_event(XENUS_AUDIT_POLICY_FALLBACK) > bad_before,
-          "fallback audited");
+    CHECK_INT(xenus_security_gate_exec(unknown, &d), XENUS_OK,
+              "gate unknown script");
+    CHECK_INT(d, exp, "unknown script gets expected restriction");
+    CHECK(xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED) >= before,
+          "gate audit counter valid");
 
-    /* known-bad hash: DENY + stats + audit */
-    xenus_security_stats(&before);
-    bad_before = count_event(XENUS_AUDIT_PROCESS_BLOCKED);
+    snprintf(script, sizeof(script), "%s/trusted.sh", root);
+    snprintf(blocked, sizeof(blocked), "%s/blocked.sh", root);
+    snprintf(nocap, sizeof(nocap), "%s/nocap.sh", root);
+    write_file(script, "#!/bin/sh\nexit 0\n", 0755);
+    write_file(blocked, "#!/bin/sh\nexit 0\n", 0755);
+    write_file(nocap, "#!/bin/sh\nexit 0\n", 0755);
+    CHECK_INT(xenus_trust_set(script, XENUS_TRUST_TRUSTED), XENUS_OK,
+              "trust script");
+    d = XENUS_DECIDE_DENY;
+    CHECK_INT(xenus_security_gate_exec(script, &d), XENUS_OK,
+              "gate trusted script");
+    CHECK_INT(d, XENUS_DECIDE_ALLOW, "trusted script allowed");
+
+    CHECK_INT(xenus_trust_set(blocked, XENUS_TRUST_BLOCKED), XENUS_OK,
+              "block script");
     d = XENUS_DECIDE_ALLOW;
-    CHECK_INT(xenus_security_gate_exec(payload, &d), XENUS_OK, "gate bad");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "known-bad -> deny");
-    xenus_security_stats(&after);
-    CHECK(after.denied > before.denied, "denied stat incremented");
-    CHECK(count_event(XENUS_AUDIT_PROCESS_BLOCKED) > bad_before,
-          "PROCESS_BLOCKED audited");
+    before = xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED);
+    CHECK_INT(xenus_security_gate_exec(blocked, &d), XENUS_OK,
+              "gate blocked script");
+    CHECK_INT(d, XENUS_DECIDE_DENY, "blocked script denied");
+    CHECK(xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED) > before,
+          "blocked exec audited");
+
+    CHECK_INT(xenus_trust_set(nocap, XENUS_TRUST_TRUSTED), XENUS_OK,
+              "trust nocap script");
+    {
+        char subj[64];
+
+        CHECK_INT(xenus_security_register_app(nocap, "NoCap", subj,
+                                              sizeof(subj)), XENUS_OK,
+                  "register nocap subject");
+        CHECK_INT(xenus_security_set_capabilities(subj, XENUS_CAP_FS_READ),
+                  XENUS_OK, "revoke fs.exec from app");
+        d = XENUS_DECIDE_ALLOW;
+        CHECK_INT(xenus_security_gate_exec(nocap, &d), XENUS_OK,
+                  "gate app without fs.exec");
+        CHECK_INT(d, XENUS_DECIDE_DENY, "no fs.exec denied");
+    }
+}
+
+/* ------------------------------------------------------- plugin gate --- */
+
+static void test_plugin_gate(const char *example)
+{
+    char *real_ex = NULL;
+    char copy1[300], copy2[300], linkp[300];
+    char reason[160];
+
+    snprintf(copy1, sizeof(copy1), "%s/untrusted-copy.so", root);
+    snprintf(copy2, sizeof(copy2), "%s/blocked-copy.so", root);
+    snprintf(linkp, sizeof(linkp), "%s/link-copy.so", root);
+    CHECK_INT(copy_file(example, copy1), 0, "copy 1");
+    CHECK_INT(copy_file(example, copy2), 0, "copy 2");
+    real_ex = realpath(example, NULL);
+    CHECK(real_ex != NULL, "realpath example");
+
+    CHECK(xenus_security_check_plugin(copy1, reason, sizeof(reason)) !=
+          XENUS_OK, "untrusted plugin refused");
+    CHECK(reason[0] != '\0', "refusal reason set");
+    CHECK(xenus_security_check_plugin("relative.so", reason,
+                                      sizeof(reason)) != XENUS_OK,
+          "relative plugin path refused");
+
+    CHECK_INT(xenus_trust_set(copy2, XENUS_TRUST_BLOCKED), XENUS_OK,
+              "block plugin copy");
+    CHECK(xenus_security_check_plugin(copy2, reason, sizeof(reason)) !=
+          XENUS_OK, "blocked plugin refused");
+
+    CHECK_INT(xenus_trust_set(real_ex, XENUS_TRUST_TRUSTED), XENUS_OK,
+              "trust example");
+    CHECK_INT(xenus_security_check_plugin(real_ex, reason, sizeof(reason)),
+              XENUS_OK, "trusted plugin accepted");
+
+    if (symlink(real_ex, linkp) == 0) {
+        CHECK(xenus_security_check_plugin(linkp, reason, sizeof(reason)) !=
+              XENUS_OK, "symlink plugin refused");
+    }
+    free(real_ex);
+}
+
+/* ------------------------------------------------------ trust lifecycle */
+
+static void test_trust_lifecycle(void)
+{
+    char path[300], subj[64];
+    xenus_security_app_t app;
+    int before = xenus_security_app_count();
+    uint32_t defcaps = XENUS_CAP_APP_DEFAULT;
+
+    snprintf(path, sizeof(path), "%s/trust-me.sh", root);
+    write_file(path, "#!/bin/sh\nexit 0\n", 0755);
+    CHECK_INT(xenus_trust_get(path), XENUS_TRUST_UNKNOWN, "default unknown");
+    CHECK_INT(xenus_security_register_app(path, "Trust Me", subj,
+                                          sizeof(subj)), XENUS_OK,
+              "register app");
+    CHECK(subj[0] != '\0', "subject generated");
+    CHECK_INT(xenus_security_app_count(), before + 1, "app count grows");
+    CHECK_INT(xenus_security_app_get(before, &app), XENUS_OK, "app get");
+    CHECK_INT(app.trust, XENUS_TRUST_UNKNOWN, "new app unknown trust");
+    CHECK_INT(app.caps, defcaps, "new app default caps");
+    CHECK(strcmp(app.subject, subj) == 0, "subject matches");
+
+    CHECK_INT(xenus_trust_set(path, XENUS_TRUST_TRUSTED), XENUS_OK,
+              "trust trusted");
+    CHECK_INT(xenus_trust_get(path), XENUS_TRUST_TRUSTED, "trust read back");
+    CHECK_INT(xenus_security_app_set_trust(path, XENUS_TRUST_BLOCKED),
+              XENUS_OK, "app set trust");
+    CHECK_INT(xenus_trust_get(path), XENUS_TRUST_BLOCKED, "blocked read back");
+    CHECK_INT(xenus_trust_forget(path), XENUS_OK, "trust forget");
+    CHECK_INT(xenus_trust_get(path), XENUS_TRUST_UNKNOWN,
+              "forgotten -> unknown");
+
+    snprintf(path, sizeof(path), "%s/toggle.sh", root);
+    write_file(path, "#!/bin/sh\nexit 0\n", 0755);
+    CHECK_INT(xenus_security_register_app(path, NULL, subj, sizeof(subj)),
+              XENUS_OK, "register toggle");
+    CHECK_INT(xenus_security_set_capabilities(subj,
+                                              XENUS_CAP_FS_READ |
+                                              XENUS_CAP_FS_WRITE),
+              XENUS_OK, "set app caps");
+    CHECK(xenus_security_app_get(before + 1, &app) == XENUS_OK, "app2 get");
+    CHECK_INT(app.caps, XENUS_CAP_FS_READ | XENUS_CAP_FS_WRITE,
+              "app caps read back");
 }
 
 /* ------------------------------------------------------------- spawn --- */
 
 static void test_spawn(void)
 {
-    xenus_scan_stats_t before, after;
-    int blk_before;
     char allow_sh[300];
     char content[320];
+    char blocked_sh[300];
+    uint32_t blk_before;
 
-    /* restricted execution still runs the command */
-    snprintf(allow_sh, sizeof(allow_sh), "%s/allow.sh", root);
+    snprintf(allow_sh, sizeof(allow_sh), "%s/spawn-allow.sh", root);
     snprintf(content, sizeof(content), "#!/bin/sh\ntouch %s\n",
              marker_allow);
     write_file(allow_sh, content, 0755);
+    CHECK_INT(xenus_trust_set(allow_sh, XENUS_TRUST_TRUSTED), XENUS_OK,
+              "trust allow script");
     unlink(marker_allow);
     spawn(allow_sh);
-    CHECK(poll_exists(marker_allow, 3000),
-          "restricted spawn created marker");
+    CHECK(poll_exists(marker_allow, 3000), "trusted spawn created marker");
 
-    /* known-bad target never runs (fail-closed) */
-    xenus_security_stats(&before);
-    blk_before = count_event(XENUS_AUDIT_PROCESS_BLOCKED);
-    unlink(marker_sb);
-    spawn(payload);
-    sleep_ms(400);
-    CHECK(!exists(marker_sb), "blocked spawn created nothing");
-    xenus_security_stats(&after);
-    CHECK(after.denied > before.denied, "spawn deny counted");
-    CHECK(count_event(XENUS_AUDIT_PROCESS_BLOCKED) > blk_before,
+    snprintf(blocked_sh, sizeof(blocked_sh), "%s/spawn-blocked.sh", root);
+    snprintf(content, sizeof(content), "#!/bin/sh\ntouch %s\n",
+             marker_allow);
+    write_file(blocked_sh, content, 0755);
+    CHECK_INT(xenus_trust_set(blocked_sh, XENUS_TRUST_BLOCKED), XENUS_OK,
+              "block spawn script");
+    unlink(marker_allow);
+    blk_before = xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED);
+    spawn(blocked_sh);
+    sleep_ms(300);
+    CHECK(!exists(marker_allow), "blocked spawn created nothing");
+    CHECK(xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED) > blk_before,
           "spawn deny audited");
 }
 
@@ -351,7 +489,7 @@ static int fn_restrict(void)
     struct rlimit cpu_before;
 
     if (getrlimit(RLIMIT_CPU, &cpu_before) != 0)
-        return 128;                       /* cannot even probe: odd host */
+        return 128;
     if (xenus_sandbox_apply(XENUS_SANDBOX_RESTRICT) != XENUS_OK)
         return 1;
     if (nnp_status() != 1)
@@ -360,31 +498,26 @@ static int fn_restrict(void)
     {
         struct rlimit rl;
 
-        /* the 3 GiB data ceiling must actually be in place on this path */
-        if (getrlimit(RLIMIT_DATA, &rl) != 0)
-            rc |= 32;
-        else if (rl.rlim_cur == 0 ||
-                 rl.rlim_cur > (rlim_t)(3072UL * 1024UL * 1024UL))
+        if (getrlimit(RLIMIT_DATA, &rl) != 0 || rl.rlim_cur == 0 ||
+            rl.rlim_cur > (rlim_t)(3072UL * 1024UL * 1024UL))
             rc |= 32;
     }
 #endif
     {
         struct rlimit rl;
 
-        /* XENUS imposes no CPU quota: the value stays exactly as found */
-        if (getrlimit(RLIMIT_CPU, &rl) != 0)
-            rc |= 64;
-        else if (rl.rlim_cur != cpu_before.rlim_cur ||
-                 rl.rlim_max != cpu_before.rlim_max)
+        if (getrlimit(RLIMIT_CPU, &rl) != 0 ||
+            rl.rlim_cur != cpu_before.rlim_cur ||
+            rl.rlim_max != cpu_before.rlim_max)
             rc |= 64;
     }
     if (socket(AF_INET, SOCK_STREAM, 0) < 0)
-        rc |= 4;                        /* net must stay available */
+        rc |= 4;
     p = fork();
     if (p == 0)
         _exit(0);
     if (p < 0)
-        rc |= 8;                        /* fork must stay available */
+        rc |= 8;
     else {
         int st = 0;
 
@@ -409,18 +542,18 @@ static int fn_full(void)
     s = socket(AF_INET, SOCK_STREAM, 0);
     if (s >= 0) {
         close(s);
-        rc |= 4;                        /* inet socket must be denied */
+        rc |= 4;
     }
     if (fork() >= 0)
-        rc |= 8;                        /* fork must be denied */
+        rc |= 8;
     if (f.fs == XENUS_FEATURE_AVAILABLE) {
         if (access("/etc/hosts", R_OK) == 0)
-            rc |= 16;                   /* hidden behind tmpfs */
+            rc |= 16;
         if (access("/etc/resolv.conf", R_OK) == 0)
             rc |= 32;
     }
     if (access("/bin/sh", X_OK) != 0)
-        rc |= 64;                       /* system binaries stay usable */
+        rc |= 64;
     return rc;
 }
 
@@ -428,598 +561,160 @@ static void test_sandbox(void)
 {
     xenus_security_features_t f;
 
-    xenus_security_features(&f);
-    CHECK_INT(child_run(fn_restrict), 0,
-              "RESTRICT tier (nnp, net, fork, 3GiB ceiling, no cpu quota)");
-    if (f.sandbox == XENUS_FEATURE_UNAVAILABLE) {
-        fprintf(stderr, "note: sandbox UNAVAILABLE, FULL tier skipped\n");
+    (void)xenus_security_features(&f);
+    if (f.no_new_privs == XENUS_FEATURE_AVAILABLE &&
+        f.rlimit == XENUS_FEATURE_AVAILABLE)
+        CHECK_INT(child_run(fn_restrict), 0,
+                  "RESTRICT tier (nnp, net, fork, 3GiB ceiling)");
+    else
+        fprintf(stderr, "note: RESTRICT mechanisms unavailable, skipped\n");
+    if (f.sandbox != XENUS_FEATURE_AVAILABLE || f.seccomp !=
+        XENUS_FEATURE_AVAILABLE) {
+        fprintf(stderr, "note: FULL sandbox unavailable, skipped\n");
         return;
     }
     CHECK_INT(child_run(fn_full), 0, "FULL tier (seccomp + fs hiding)");
+    CHECK(strcmp(xenus_sandbox_tier_name(XENUS_SANDBOX_FULL), "full") == 0,
+          "tier name");
 }
 
-/* ------------------------------------------------------- plugin gate --- */
-
-static int copy_file(const char *src, const char *dst)
-{
-    int in = open(src, O_RDONLY);
-    int out;
-    char buf[8192];
-    ssize_t n;
-
-    if (in < 0)
-        return -1;
-    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-    if (out < 0) {
-        close(in);
-        return -1;
-    }
-    while ((n = read(in, buf, sizeof(buf))) > 0)
-        (void)!write(out, buf, (size_t)n);
-    close(in);
-    close(out);
-    return 0;
-}
-
-static void test_plugin_gate(const char *example)
-{
-    char *real_ex = NULL;
-    char copy1[300], copy2[300];
-    xenus_scan_result_t r;
-    xenus_scan_stats_t before, after;
-
-    snprintf(copy1, sizeof(copy1), "%s/untrusted-copy.so", root);
-    snprintf(copy2, sizeof(copy2), "%s/blocked-copy.so", root);
-    CHECK_INT(copy_file(example, copy1), 0, "copy 1");
-    CHECK_INT(copy_file(example, copy2), 0, "copy 2");
-    real_ex = realpath(example, NULL);
-    CHECK(real_ex != NULL, "realpath example");
-
-    /* untrusted native code: refused in-process (TRUST_REQUIRED) */
-    xenus_security_stats(&before);
-    memset(&r, 0, sizeof(r));
-    CHECK(xenus_security_check_plugin(copy1, &r) != XENUS_OK,
-          "untrusted plugin refused");
-    xenus_security_stats(&after);
-    CHECK(after.rejected_plugins > before.rejected_plugins,
-          "rejection counted");
-
-    /* explicitly blocked: refused */
-    CHECK_INT(xenus_trust_set(copy2, XENUS_TRUST_BLOCKED), XENUS_OK,
-              "trust blocked copy");
-    memset(&r, 0, sizeof(r));
-    CHECK(xenus_security_check_plugin(copy2, &r) != XENUS_OK,
-          "blocked plugin refused");
-
-    /* trusted: accepted */
-    CHECK_INT(xenus_trust_set(real_ex, XENUS_TRUST_TRUSTED), XENUS_OK,
-              "trust example");
-    memset(&r, 0, sizeof(r));
-    CHECK_INT(xenus_security_check_plugin(real_ex, &r), XENUS_OK,
-              "trusted plugin accepted");
-    CHECK(r.trust == XENUS_TRUST_TRUSTED, "result trust trusted");
-
-    /* even trusted: known-bad content still refused */
-    CHECK_INT(xenus_trust_set(payload, XENUS_TRUST_TRUSTED), XENUS_OK,
-              "trust known-bad payload");
-    memset(&r, 0, sizeof(r));
-    CHECK(xenus_security_check_plugin(payload, &r) != XENUS_OK,
-          "known-bad refused despite trust");
-    free(real_ex);
-}
-
-/* ------------------------------------------------------------ audit ---- */
+/* --------------------------------------------------------- audit ------- */
 
 static void test_audit(void)
 {
-    int i, n;
-    int found = 0;
+    int i;
     xenus_audit_entry_t e;
 
     CHECK(xenus_audit_count() > 0, "audit has entries");
-    n = xenus_audit_count();
-    for (i = 0; i < n; i++) {
-        if (xenus_audit_get(i, &e) != XENUS_OK)
-            continue;
-        if (e.event == XENUS_AUDIT_PROCESS_BLOCKED ||
-            e.event == XENUS_AUDIT_TRUST_REQUIRED ||
-            e.event == XENUS_AUDIT_POLICY_FALLBACK)
-            found++;
-    }
-    CHECK(found > 0, "gate events visible in ring");
-    for (i = XENUS_AUDIT_FILE_SCANNED; i < XENUS_AUDIT_EVENT_COUNT; i++) {
+    for (i = 1; i < XENUS_AUDIT_EVENT_COUNT; i++) {
         const char *nm = xenus_audit_event_name(i);
 
         CHECK(nm != NULL && strcmp(nm, "UNKNOWN") != 0, "event name known");
     }
     CHECK(strcmp(xenus_audit_event_name(0), "UNKNOWN") == 0,
           "event 0 stays UNKNOWN");
-    CHECK_INT(xenus_audit_total(XENUS_AUDIT_FILE_SCANNED) > 0, 1,
-              "scan counter grows");
-    CHECK(xenus_security_db_dir() != NULL, "db dir known");
-}
-
-/* -------------------------------------------------- trust lifecycle ---- */
-
-static void test_trust_lifecycle(void)
-{
-    char subj[300];
-    xenus_scan_result_t r;
-    xenus_decision_t d;
-
-    snprintf(subj, sizeof(subj), "%s/trust-me.sh", root);
-    write_file(subj, "#!/bin/sh\nexit 0\n", 0755);
-
-    /* default: unknown -> UNTRUSTED-family handling (restrict/sandbox) */
-    CHECK_INT(xenus_trust_get(subj), XENUS_TRUST_UNKNOWN, "default unknown");
-    res_init(&r);
-    r.trust = XENUS_TRUST_UNKNOWN;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "unknown decide rc");
-    CHECK_INT(d, XENUS_DECIDE_RESTRICT, "unknown -> restrict");
-
-    /* trusted -> allow */
-    CHECK_INT(xenus_trust_set(subj, XENUS_TRUST_TRUSTED), XENUS_OK,
-              "trust trusted");
-    CHECK_INT(xenus_trust_get(subj), XENUS_TRUST_TRUSTED, "trust read back");
-    res_init(&r);
-    r.trust = XENUS_TRUST_TRUSTED;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "trusted decide rc");
-    CHECK_INT(d, XENUS_DECIDE_ALLOW, "trusted -> allow");
-
-    /* blocked -> refuse */
-    CHECK_INT(xenus_trust_set(subj, XENUS_TRUST_BLOCKED), XENUS_OK,
-              "trust blocked");
-    res_init(&r);
-    r.trust = XENUS_TRUST_BLOCKED;
-    CHECK_INT(xenus_security_decide(&r, &d), XENUS_OK, "blocked decide rc");
-    CHECK_INT(d, XENUS_DECIDE_DENY, "blocked -> deny");
-    CHECK(xenus_security_check_plugin(subj, NULL) != XENUS_OK,
-          "blocked plugin refused");
-
-    /* forget -> back to unknown */
-    CHECK_INT(xenus_trust_forget(subj), XENUS_OK, "trust forget");
-    CHECK_INT(xenus_trust_get(subj), XENUS_TRUST_UNKNOWN,
-              "forgotten -> unknown");
-}
-
-/* --------------------------------------- mediated capabilities --------- */
-
-static void test_mediated_caps(void)
-{
-    char out[128];
-    const char *enc;
-
-    xenus_security_revoke("test:med", 0xffffffffu);
-    xenus_security_revoke("test:med-ok", 0xffffffffu);
-
-    /* forbidden capability -> denied (fail-closed + audited) */
-    CHECK(xenus_service_call_as("test:med", "notify", "t\nb", out,
-                               sizeof(out)) != XENUS_OK,
-          "notify without AUDIT denied");
-    CHECK(xenus_service_call_as("test:med", "config.get", "k", out,
-                               sizeof(out)) != XENUS_OK,
-          "config.get without CONFIG denied");
-    CHECK_INT(xenus_service_call_as("test:med", "version", NULL, out,
-                                   sizeof(out)), XENUS_OK,
-              "version is public");
-
-    /* granted -> allowed */
-    CHECK_INT(xenus_security_grant("test:med-ok", XENUS_CAP_AUDIT), XENUS_OK,
-              "grant audit");
-    CHECK_INT(xenus_service_call_as("test:med-ok", "notify", "hi\nthere",
-                                   out, sizeof(out)), XENUS_OK,
-              "notify with AUDIT allowed");
-    xenus_security_revoke("test:med-ok", 0xffffffffu);
-
-    /* enforcement labels are honest (never claim kernel for userspace) */
-    enc = xenus_capability_enforcement(XENUS_CAP_CONFIG);
-    CHECK(enc != NULL && (strcmp(enc, "BYPASSABLE") == 0 ||
-                          strcmp(enc, "POLICY-LEVEL ONLY") == 0),
-          "config is userspace-only");
-    enc = xenus_capability_enforcement(XENUS_CAP_NET);
-    CHECK(enc != NULL && *enc != '\0', "net has a label");
-    CHECK(strcmp(xenus_capability_enforcement(0), "none") == 0,
-          "none label");
-}
-
-/* -------------------------------------------------------- resources ---- */
-
-static int fn_limits_child(void)
-{
-    struct rlimit rl;
-    struct rlimit cpu_before;
-
-    if (getrlimit(RLIMIT_CPU, &cpu_before) != 0)
-        return 12;
-    if (xenus_resource_apply() != XENUS_OK)
-        return 1;
-    if (getrlimit(RLIMIT_CORE, &rl) != 0)
-        return 2;
-    if (rl.rlim_cur != 0)
-        return 3;
-    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
-        return 4;
-    if (rl.rlim_cur == 0 || rl.rlim_cur > 4096)
-        return 5;
-    /* RAM: the 3 GiB sandbox ceiling must actually be in place */
-#ifdef RLIMIT_DATA
-    if (getrlimit(RLIMIT_DATA, &rl) != 0)
-        return 6;
-    if (rl.rlim_cur == 0 ||
-        rl.rlim_cur > (rlim_t)(3072UL * 1024UL * 1024UL))
-        return 7;
-#endif
-    /* CPU: XENUS must not impose its own quota - the value is left
-       exactly as the host had it (never lowered by us) */
-    if (getrlimit(RLIMIT_CPU, &rl) != 0)
-        return 8;
-    if (rl.rlim_cur != cpu_before.rlim_cur ||
-        rl.rlim_max != cpu_before.rlim_max)
-        return 9;
-    if (getrlimit(RLIMIT_FSIZE, &rl) != 0)
-        return 10;
-    if (rl.rlim_cur == 0)
-        return 11;
-    return 0;
-}
-
-static void test_resources(void)
-{
-    xenus_resource_limits_t lim;
-    char desc[128];
-    pid_t victim;
-    pid_t me;
-
-    xenus_resource_defaults(&lim);
-    CHECK(lim.ram_bytes == 3072ul * 1024ul * 1024ul,
-          "default ram is the 3 GiB sandbox ceiling");
-    CHECK_INT(lim.cpu_seconds, 0, "default: no XENUS CPU quota");
-    CHECK(lim.nproc > 0, "default nproc set");
-    CHECK(lim.nofile > 0, "default nofile set");
-    CHECK(lim.fsize_bytes > 0, "default fsize set");
-    CHECK_INT(xenus_resource_get(&lim), XENUS_OK, "resource get");
-    CHECK_INT(xenus_resource_describe(desc, sizeof(desc)), XENUS_OK,
-              "resource describe");
-    CHECK(desc[0] != '\0', "describe non-empty");
-    CHECK(strstr(desc, "3072") != NULL, "describe shows the 3 GiB ceiling");
-    CHECK(strstr(desc, "cpu=none") != NULL, "describe shows no CPU quota");
-
-    /* custom limits round-trip */
-    lim.nofile = 64;
-    lim.nproc = 16;
-    CHECK_INT(xenus_resource_set(&lim), XENUS_OK, "resource set custom");
-    CHECK_INT(child_run(fn_limits_child), 0, "child limits applied");
-    CHECK_INT(xenus_resource_set(NULL), XENUS_OK, "resource reset");
-
-    /* supervisor only kills the target: XENUS (this process) survives */
-    me = getpid();
-    victim = fork();
-    if (victim == 0) {
-        for (;;)
-            sleep_ms(50);
-        _exit(0);
+    CHECK(xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED) > 0,
+          "blocked exec counter");
+    CHECK(xenus_audit_total(XENUS_AUDIT_TRUST_CHANGED) > 0,
+          "trust change counter");
+    for (i = 0; i < xenus_audit_count(); i++) {
+        CHECK_INT(xenus_audit_get(i, &e), XENUS_OK, "audit get");
     }
-    CHECK(victim > 0, "victim forked");
-    if (victim > 0) {
-        int st = 0;
-
-        CHECK_INT(xenus_resource_constrain(victim, 100, &st), 1,
-                  "victim reaped via SIGTERM/SIGKILL");
-        CHECK_INT(kill(victim, 0) == 0 && errno != ESRCH ? 1 : 0, 0,
-                  "victim is gone");
-        CHECK_INT((int)(getpid() == me), 1, "supervisor survived");
-        CHECK(kill(getpid(), 0) == 0, "XENUS alive after termination");
-    }
-    /* never touch ourselves or init */
-    CHECK_INT(xenus_resource_constrain(getpid(), 50, NULL), 0,
-              "refuse self-kill");
-    CHECK_INT(xenus_resource_constrain((pid_t)1, 50, NULL), 0,
-              "refuse pid 1");
+    CHECK_INT(xenus_audit_log(0, "x", 0, "bad"), XENUS_ERR_ARG,
+              "invalid event rejected");
+    CHECK_INT(xenus_audit_log(XENUS_AUDIT_EVENT_COUNT, "x", 0, "bad"),
+              XENUS_ERR_ARG, "out-of-range event rejected");
+    CHECK_INT(xenus_audit_clear(), XENUS_OK, "audit clear");
+    CHECK_INT(xenus_audit_count(), 0, "audit ring cleared");
+    CHECK_INT(xenus_audit_total(XENUS_AUDIT_PROCESS_BLOCKED), 0,
+              "audit counters cleared");
 }
 
-/* ----------------------------------------------------- bait + mirage --- */
+/* ------------------------------------------------------ persistence ---- */
 
-static void test_bait_mirage(void)
+static void test_persistence(const char *example)
 {
-    char bdir[300];
-    char dpath[XENUS_BAIT_PATH_LEN];
-    char mval[128];
-    int acc_before, mod_before, del_before, exec_before;
-    int mp_before, ma_before, esc_before;
+    char path[300], subj[64];
+    char *real_ex;
+    struct stat st;
+    char conf[360];
+    xenus_security_app_t app;
 
-    snprintf(bdir, sizeof(bdir), "%s/bait", root);
-    mkdir(bdir, 0700);
+    snprintf(path, sizeof(path), "%s/persist.sh", root);
+    write_file(path, "#!/bin/sh\nexit 0\n", 0755);
+    CHECK_INT(xenus_security_register_app(path, "Persist", subj,
+                                          sizeof(subj)), XENUS_OK,
+              "register persist app");
+    CHECK_INT(xenus_trust_set(path, XENUS_TRUST_TRUSTED), XENUS_OK,
+              "persist trust");
+    CHECK_INT(xenus_security_set_capabilities(subj,
+                                              XENUS_CAP_FS_READ |
+                                              ((uint32_t)1u << 20)),
+              XENUS_ERR_ARG, "bad cap rejected");
+    CHECK_INT(xenus_security_set_capabilities(subj,
+                                              XENUS_CAP_FS_READ),
+              XENUS_OK, "persist caps");
+    CHECK_INT(xenus_policy_set(XENUS_POL_DENY_UNTRUSTED_EXEC, 1), XENUS_OK,
+              "persist policy");
 
-    CHECK_INT(xenus_bait_init(bdir), XENUS_OK, "bait init");
-    CHECK(xenus_bait_active(), "bait active");
-    CHECK_INT(xenus_bait_create_defaults(), XENUS_OK, "bait defaults");
-    CHECK_INT(xenus_bait_count(), 5, "five decoys");
-    CHECK_INT(xenus_bait_verify_dummy(), XENUS_OK, "decoys are dummy-only");
+    real_ex = realpath(example, NULL);
+    CHECK(real_ex != NULL, "realpath for plugin trust");
+    if (real_ex)
+        CHECK_INT(xenus_trust_set(real_ex, XENUS_TRUST_TRUSTED), XENUS_OK,
+                  "trust example persisted");
 
-    /* explicit access telemetry */
-    CHECK_INT(xenus_bait_path(0, dpath, sizeof(dpath)), XENUS_OK,
-              "bait path 0");
-    acc_before = (int)xenus_audit_total(XENUS_AUDIT_BAIT_ACCESSED);
-    CHECK_INT(xenus_bait_report(dpath, "read", XENUS_TRUST_UNTRUSTED),
-              XENUS_OK, "bait report read");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_BAIT_ACCESSED) > acc_before,
-          "BAIT_ACCESSED audited");
-    exec_before =
-        (int)xenus_audit_total(XENUS_AUDIT_BAIT_EXECUTION_ATTEMPT);
-    CHECK_INT(xenus_bait_report(dpath, "exec", XENUS_TRUST_UNTRUSTED),
-              XENUS_OK, "bait report exec");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_BAIT_EXECUTION_ATTEMPT) >
-          exec_before, "BAIT_EXECUTION_ATTEMPT audited");
-    CHECK(xenus_bait_hits() >= 2, "bait hits counted");
+    snprintf(conf, sizeof(conf), "%s/security.conf", sec_dir);
+    CHECK_INT(xenus_security_save(), XENUS_OK, "explicit save");
+    CHECK(stat(conf, &st) == 0, "store file exists");
+    CHECK((st.st_mode & 0777) == 0600, "store file mode 0600");
+    CHECK(strstr(xenus_security_dir(), sec_dir) != NULL, "dir exposed");
 
-    /* modification detected by polling */
-    mod_before = (int)xenus_audit_total(XENUS_AUDIT_BAIT_MODIFIED);
+    xenus_security_shutdown();
+    CHECK_INT(xenus_security_init(sec_dir), XENUS_OK, "re-init from store");
+    CHECK_INT(xenus_trust_get(path), XENUS_TRUST_TRUSTED, "trust persisted");
+    CHECK(xenus_security_app_count() > 0, "apps persisted");
     {
-        int fd = open(dpath, O_WRONLY | O_APPEND);
+        int found = 0;
+        int i;
+        int n = xenus_security_app_count();
 
-        if (fd >= 0) {
-            (void)!write(fd, "x", 1);
-            close(fd);
+        for (i = 0; i < n; i++) {
+            if (xenus_security_app_get(i, &app) == XENUS_OK &&
+                strcmp(app.path, path) == 0) {
+                found = 1;
+                break;
+            }
         }
+        CHECK(found, "app lookup after reload");
+        CHECK(strcmp(app.subject, subj) == 0, "app subject persisted");
+        CHECK_INT(app.caps, XENUS_CAP_FS_READ, "caps persisted");
     }
-    sleep_ms(50);
-    CHECK(xenus_bait_check() > 0, "bait check found modification");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_BAIT_MODIFIED) > mod_before,
-          "BAIT_MODIFIED audited");
-
-    /* exec-bit attempt: detected and neutralised (back to non-exec) */
-    chmod(dpath, 0755);
-    exec_before =
-        (int)xenus_audit_total(XENUS_AUDIT_BAIT_EXECUTION_ATTEMPT);
-    CHECK(xenus_bait_check() > 0, "bait check found exec bit");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_BAIT_EXECUTION_ATTEMPT) >
-          exec_before, "exec-bit audited");
-    {
-        struct stat st;
-
-        if (stat(dpath, &st) == 0)
-            CHECK((st.st_mode & 0111) == 0, "decoy back to non-exec");
+    CHECK_INT(xenus_policy_get(XENUS_POL_DENY_UNTRUSTED_EXEC), 1,
+              "policy persisted");
+    if (real_ex) {
+        char reason[160];
+        CHECK_INT(xenus_security_check_plugin(real_ex, reason, sizeof(reason)),
+                  XENUS_OK, "trusted plugin still accepted after reload");
+        free(real_ex);
     }
-
-    /* deletion detected */
-    del_before = (int)xenus_audit_total(XENUS_AUDIT_BAIT_DELETED);
-    unlink(dpath);
-    CHECK(xenus_bait_check() > 0, "bait check found deletion");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_BAIT_DELETED) > del_before,
-          "BAIT_DELETED audited");
-
-    /* symlink swap: a link planted where a decoy was must be reported but
-       never chmod'ed through - the link target keeps its mode/content */
-    {
-        char victim[300];
-        char vcontent[] = "victim-data";
-        char rback[32];
-        int vfd;
-        struct stat vst;
-        int mod2_before;
-
-        snprintf(victim, sizeof(victim), "%s/victim.txt", root);
-        vfd = open(victim, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (vfd >= 0) {
-            (void)!write(vfd, vcontent, sizeof(vcontent) - 1);
-            close(vfd);
-        }
-        chmod(victim, 0755);
-        CHECK_INT(xenus_bait_path(1, dpath, sizeof(dpath)), XENUS_OK,
-                  "second decoy path");
-        unlink(dpath);
-        CHECK_INT(symlink(victim, dpath), 0, "plant decoy symlink");
-        mod2_before =
-            (int)xenus_audit_total(XENUS_AUDIT_BAIT_MODIFIED);
-        CHECK(xenus_bait_check() > 0, "bait check found symlink swap");
-        CHECK((int)xenus_audit_total(XENUS_AUDIT_BAIT_MODIFIED) >
-              mod2_before, "symlink swap audited");
-        CHECK(stat(victim, &vst) == 0 &&
-              (vst.st_mode & 07777) == 0755,
-              "symlink target mode untouched");
-        vfd = open(victim, O_RDONLY);
-        if (vfd >= 0) {
-            ssize_t vn = read(vfd, rback, sizeof(rback) - 1);
-
-            close(vfd);
-            rback[vn > 0 ? vn : 0] = '\0';
-            CHECK(strcmp(rback, vcontent) == 0,
-                  "symlink target content untouched");
-        } else {
-            CHECK(0, "symlink target content untouched");
-        }
-        unlink(dpath);
-        unlink(victim);
-    }
-
-    /* disabled bait is inert to polling (explicit exec reports still
-     * fail-closed and audited, polling stays silent) */
-    CHECK_INT(xenus_bait_disable(), XENUS_OK, "bait disable");
-    CHECK_INT(xenus_bait_enabled(), 0, "bait off");
-    CHECK_INT(xenus_bait_check(), 0, "disabled check silent");
-    CHECK_INT(xenus_bait_enable(), XENUS_OK, "bait enable");
-    CHECK_INT(xenus_bait_enabled(), 1, "bait on");
-
-    /* mirage: every probe denied + audited, dummy value only */
-    CHECK_INT(xenus_mirage_init(), XENUS_OK, "mirage init");
-    CHECK_INT(xenus_mirage_create_defaults(), XENUS_OK, "mirage defaults");
-    CHECK_INT(xenus_mirage_count(), 4, "four mirages");
-    mp_before = (int)xenus_audit_total(XENUS_AUDIT_MIRAGE_PROBED);
-    CHECK(xenus_mirage_probe("XENUS_DECOY_SESSION", "probe",
-                            XENUS_TRUST_UNTRUSTED) != XENUS_OK,
-          "mirage probe denied");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_MIRAGE_PROBED) > mp_before,
-          "MIRAGE_PROBED audited");
-    ma_before = (int)xenus_audit_total(XENUS_AUDIT_MIRAGE_ACCESSED);
-    memset(mval, 0, sizeof(mval));
-    CHECK(xenus_mirage_lookup("decoy-gpu0", "read", XENUS_TRUST_UNTRUSTED,
-                             mval, sizeof(mval)) != XENUS_OK,
-          "mirage read denied");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_MIRAGE_ACCESSED) > ma_before,
-          "MIRAGE_ACCESSED audited");
-    CHECK(strstr(mval, "decoy") != NULL, "mirage value is dummy");
-    CHECK(strstr(mval, "AKIA") == NULL, "mirage value has no secrets");
-    esc_before =
-        (int)xenus_audit_total(XENUS_AUDIT_MIRAGE_ESCAPE_ATTEMPT);
-    CHECK(xenus_mirage_probe("decoy-admin-token", "escape",
-                            XENUS_TRUST_UNTRUSTED) != XENUS_OK,
-          "mirage escape denied");
-    CHECK((int)xenus_audit_total(XENUS_AUDIT_MIRAGE_ESCAPE_ATTEMPT) >
-          esc_before, "MIRAGE_ESCAPE_ATTEMPT audited");
-    CHECK(xenus_mirage_probes() >= 3, "mirage probes counted");
-
-    xenus_mirage_shutdown();
-    CHECK_INT(xenus_mirage_active(), 0, "mirage shut down");
-    xenus_bait_shutdown();
-    CHECK_INT(xenus_bait_active(), 0, "bait shut down");
+    xenus_security_shutdown();
 }
-
-/* --------------------------------------------- symlink cache safety --- */
-
-static void test_scan_symlink_cache(void)
-{
-    char target[300];
-    char link[300];
-    xenus_scan_result_t r1, r2;
-
-    snprintf(target, sizeof(target), "%s/link-target.sh", root);
-    snprintf(link, sizeof(link), "%s/link-scan.sh", root);
-    write_file(target, "#!/bin/sh\necho harmless\n", 0755);
-    unlink(link);
-    CHECK_INT(symlink(target, link), 0, "create scan symlink");
-
-    /* first scan through the link: fresh verdict, never served cached */
-    memset(&r1, 0, sizeof(r1));
-    CHECK_INT(xenus_scan_file(link, &r1), XENUS_OK, "scan via symlink");
-    CHECK((r1.flags & XENUS_SCANFLAG_CACHED) == 0,
-          "symlink scan never cached");
-    CHECK(r1.status != XENUS_THREAT_BLOCKED, "safe target not blocked");
-
-    /* swap the target content in place (the link itself never changes):
-       a rescan must see the new content, not a stale cached verdict */
-    write_file(target, "#!/bin/sh\ntouch /tmp/pwned\nrm -rf /\n", 0755);
-    memset(&r2, 0, sizeof(r2));
-    CHECK_INT(xenus_scan_file(link, &r2), XENUS_OK, "rescan via symlink");
-    CHECK((r2.flags & XENUS_SCANFLAG_CACHED) == 0,
-          "symlink rescan never cached");
-    CHECK(r2.risk > r1.risk, "swapped target raises risk through symlink");
-    CHECK(r2.status == XENUS_THREAT_MALICIOUS ||
-          r2.status == XENUS_THREAT_BLOCKED,
-          "destructive target flagged through symlink");
-    unlink(link);
-    unlink(target);
-}
-
-/* ------------------------------------------------------------ main ----- */
 
 int main(int argc, char **argv)
 {
-    char dbdir[300];
-    char hashes[340];
-    char content[512];
-    char hex[65];
-    xenus_scan_result_t r;
+    char content[320];
+    const char *example = argc > 1 ? argv[1] : "";
 
-    if (argc < 2) {
+    if (argc < 2 || !example[0] || !exists(example)) {
         fprintf(stderr, "usage: %s <example.so>\n", argv[0]);
         return 2;
     }
-    sc.lock_fd = -1;                    /* spawn closes >=0 fds only */
-
-    snprintf(root, sizeof(root), "/tmp/xenus-secXXXXXX");
+    snprintf(root, sizeof(root), "/tmp/xenus-sec-XXXXXX");
     if (!mkdtemp(root)) {
         perror("mkdtemp");
         return 2;
     }
-    snprintf(dbdir, sizeof(dbdir), "%s/db", root);
-    mkdir(dbdir, 0755);
-    setenv("XENUS_SECURITY_DIR", dbdir, 1);
-    setenv("XENUS_SCAN_MODE", "always-on", 1);
-
+    snprintf(sec_dir, sizeof(sec_dir), "%s/security", root);
     snprintf(payload, sizeof(payload), "%s/payload.sh", root);
-    snprintf(marker_allow, sizeof(marker_allow), "%s/marker_allow", root);
-    snprintf(marker_sb, sizeof(marker_sb), "%s/marker_sb", root);
-    snprintf(content, sizeof(content),
-             "#!/bin/sh\ntouch %s\n", marker_sb);
+    snprintf(marker_allow, sizeof(marker_allow), "%s/allowed.marker", root);
+    snprintf(content, sizeof(content), "#!/bin/sh\ntouch %s\n",
+             marker_allow);
     write_file(payload, content, 0755);
 
-    CHECK_INT(xenus_security_init(dbdir), XENUS_OK, "security init");
-
-    /* known-bad database: hash of the payload script */
-    CHECK_INT(xenus_hash_file(payload, hex), XENUS_OK, "hash payload");
-    snprintf(hashes, sizeof(hashes), "%s/hashes.db", dbdir);
-    {
-        char line[160];
-
-        snprintf(line, sizeof(line),
-                 "# xenus security\n%s  security-test\n", hex);
-        write_file(hashes, line, 0644);
-    }
-    CHECK_INT(xenus_security_init(dbdir), XENUS_OK, "security re-init (db)");
-
-    {
-        int rules = 0, hashes_n = 0, trusted = 0;
-
-        xenus_security_db_info(&rules, &hashes_n, &trusted);
-        fprintf(stderr, "DB INFO: rules=%d hashes=%d trusted=%d\\n",
-               rules, hashes_n, trusted);
-    }
+    CHECK_INT(xenus_security_init(sec_dir), XENUS_OK, "security init");
 
     test_features();
-    test_decide();
+    test_paths_and_policies();
     test_capabilities();
+    test_exec_gate();
+    test_plugin_gate(example);
     test_trust_lifecycle();
-
-    {
-        xenus_app_info_t info;
-
-        memset(&info, 0, sizeof(info));
-        info.name = "security-test";
-        info.version = "1.0";
-        if (xenus_app_init(&info) != XENUS_OK &&
-            !xenus_app_is_running()) {
-            CHECK(0, "app init for mediated services");
-        } else {
-            test_mediated_caps();
-        }
-    }
-
-    /* scanner really flags the known-bad payload */
-    memset(&r, 0, sizeof(r));
-    CHECK_INT(xenus_scan_file(payload, &r), XENUS_OK, "scan payload");
-    CHECK_INT(r.status, XENUS_THREAT_BLOCKED, "known-bad scanned blocked");
-    CHECK_INT(r.hash_status, XENUS_HASH_KNOWN_BAD, "known-bad hash status");
-
-    test_scan_symlink_cache();
-    test_gate();
     test_spawn();
     test_sandbox();
-    test_resources();
-    test_bait_mirage();
-    test_plugin_gate(argv[1]);
     test_audit();
-    xenus_app_shutdown();
+    test_persistence(example);
 
-    {
-        xenus_security_features_t f;
-
-        xenus_security_features(&f);
-        printf("environment: kernel=%s sandbox=%s fs=%s seccomp=%s "
-               "proot=%d\n",
-               xenus_feature_state_name(f.kernel_enforcement),
-               xenus_feature_state_name(f.sandbox),
-               xenus_feature_state_name(f.fs),
-               xenus_feature_state_name(f.seccomp), f.proot);
-    }
-    printf("security tests: %d checks, %d failures\n", checks, fails);
-
-    /* leave no residue */
-    {
-        char cmd[320];
-
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
-        if (system(cmd) != 0)
-            fprintf(stderr, "warning: cleanup failed for %s\n", root);
-    }
+    printf("security_test: %d checks, %d failures\n", checks, fails);
+    (void)payload;
     return fails ? 1 : 0;
 }

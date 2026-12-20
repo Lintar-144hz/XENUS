@@ -277,6 +277,97 @@ static int proot_detected(void)
     return 0;
 }
 
+static int read_first_line(const char *path, char *buf, size_t len)
+{
+    FILE *f = fopen(path, "r");
+    size_t n;
+
+    if (!f)
+        return 0;
+    if (!fgets(buf, (int)len, f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+        buf[--n] = '\0';
+    return 1;
+}
+
+static int detect_android(void)
+{
+    if (getenv("ANDROID_ROOT") || getenv("ANDROID_DATA") ||
+        getenv("TERMUX_VERSION"))
+        return 1;
+    if (access("/system/build.prop", R_OK) == 0)
+        return 1;
+    return 0;
+}
+
+static int detect_apparmor_enforced(void)
+{
+    char line[128];
+
+    if (!read_first_line("/proc/self/attr/current", line, sizeof(line)))
+        return 0;
+    if (!line[0] || strcmp(line, "unconfined") == 0)
+        return 0;
+    return 1;
+}
+
+static xenus_feature_state_t probe_apparmor_state(void)
+{
+    char line[32];
+    int enabled;
+
+    if (!read_first_line("/sys/module/apparmor/parameters/enabled",
+                         line, sizeof(line)))
+        return XENUS_FEATURE_UNAVAILABLE;
+    enabled = (line[0] == 'Y' || line[0] == '1');
+    if (!enabled)
+        return XENUS_FEATURE_UNAVAILABLE;
+    if (access("/proc/self/attr/current", R_OK) != 0)
+        return XENUS_FEATURE_LIMITED;
+    return XENUS_FEATURE_AVAILABLE;
+}
+
+static xenus_feature_state_t probe_fs_permissions_state(void)
+{
+    char tmpl[] = "/tmp/.xenus-fsprobe-XXXXXX";
+    struct stat st;
+    int fd;
+    int ok = 1;
+
+    fd = mkstemp(tmpl);
+    if (fd < 0)
+        return XENUS_FEATURE_UNAVAILABLE;
+    if (fchmod(fd, 0600) != 0)
+        ok = 0;
+    if (fstat(fd, &st) != 0 || (st.st_mode & 0777) != 0600 ||
+        st.st_uid != geteuid())
+        ok = 0;
+    close(fd);
+    unlink(tmpl);
+    if (!ok)
+        return XENUS_FEATURE_UNAVAILABLE;
+    if (proot_detected())
+        return XENUS_FEATURE_LIMITED;
+    return XENUS_FEATURE_AVAILABLE;
+}
+
+static xenus_feature_state_t probe_uid_gid_state(void)
+{
+    uid_t r, e, s;
+    gid_t gr, ge, gs;
+
+    if (getresuid(&r, &e, &s) != 0 || getresgid(&gr, &ge, &gs) != 0)
+        return XENUS_FEATURE_UNAVAILABLE;
+    if (proot_detected())
+        return XENUS_FEATURE_LIMITED;
+    return XENUS_FEATURE_AVAILABLE;
+}
+
 static void probe_features(void)
 {
     /* run_child() depends on waitpid().  The WM runs with SIGCHLD set to
@@ -296,6 +387,7 @@ static void probe_features(void)
     memset(&feat, 0, sizeof(feat));
 
     feat.proot = proot_detected();
+    feat.android = detect_android();
 
     feat.no_new_privs = run_child(probe_nnp_body) == 0
                             ? XENUS_FEATURE_AVAILABLE
@@ -309,6 +401,10 @@ static void probe_features(void)
     feat.fs = run_child(probe_fs_body) == 0
                   ? XENUS_FEATURE_AVAILABLE
                   : XENUS_FEATURE_UNAVAILABLE;
+    feat.apparmor = probe_apparmor_state();
+    feat.apparmor_enforced = detect_apparmor_enforced();
+    feat.fs_permissions = probe_fs_permissions_state();
+    feat.uid_gid = probe_uid_gid_state();
 
     /* honest combination labels */
     if (feat.no_new_privs == XENUS_FEATURE_AVAILABLE &&
@@ -328,9 +424,7 @@ static void probe_features(void)
     else
         feat.sandbox = XENUS_FEATURE_LIMITED;
 
-    feat.scanner_active =
-        xenus_security_get_scan_mode() != XENUS_SCAN_OFF;
-    feat.policy_active = 1;             /* policy gate is always compiled in */
+    feat.policy_active = 1;             /* access-control gate is always in */
     feat_done = 1;
     if (borrowed)
         signal(SIGCHLD, old_chld);

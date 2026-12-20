@@ -1093,27 +1093,37 @@ static void st_system(int x, int y, int w){
 
 static void st_security(int x, int y, int w)
 {
-    xenus_scan_mode_t scan = xenus_security_get_scan_mode();
-    const char *name = scan == XENUS_SCAN_OFF ? "Off"
-        : scan == XENUS_SCAN_PASSIVE ? "On demand"
-        : scan == XENUS_SCAN_ALWAYS_ON ? "On access" : "Unknown";
+    xenus_security_status_t st;
+    xenus_security_features_t feat;
     int confirm = 1, restore = 0, autostart = 1;
-    char value[96];
+    char value[192];
 
+    memset(&st, 0, sizeof(st));
+    memset(&feat, 0, sizeof(feat));
+    (void)xenus_security_status(&st);
+    (void)xenus_security_features(&feat);
     if (xenus_channels_ready()) {
         xenus_channels_get_bool(XENUS_CH_SECURITY, "confirm_delete", &confirm);
         xenus_channels_get_bool(XENUS_CH_SESSION, "restore_apps", &restore);
         xenus_channels_get_bool(XENUS_CH_SESSION, "autostart", &autostart);
     }
 
-    st_card(x, y, w, 110);
-    st_small(x + 20, y + 22, "SECURITY", st_muted());
-    snprintf(value, sizeof(value), "%s", name);
-    st_kv(x + 20, y + 52, "Threat scan mode", value);
-    st_button(x + 20, y + 72, 160, 30, "Open Security Center",
+    st_card(x, y, w, 150);
+    st_small(x + 20, y + 22, "SECURITY CENTER", st_muted());
+    snprintf(value, sizeof(value), "%s  |  score %d/100", st.headline,
+             st.score);
+    st_kv(x + 20, y + 50, "Protection", value);
+    snprintf(value, sizeof(value), "%d tracked  |  %d trusted  |  %d blocked",
+             st.tracked_apps, st.trusted_apps, st.blocked_apps);
+    st_kv(x + 20, y + 74, "Applications", value);
+    snprintf(value, sizeof(value), "Access control %s  |  Sandbox %s",
+             st.policy_active ? "active" : "off",
+             xenus_feature_state_name(feat.sandbox));
+    st_kv(x + 20, y + 98, "Enforcement", value);
+    st_button(x + 20, y + 112, 180, 28, "Open Security Center",
               ST_ID_OPEN_SECURITY, 0, 1);
 
-    y += 124;
+    y += 164;
     st_card(x, y, w, 230);
     st_small(x + 20, y + 22, "BEHAVIOUR", st_muted());
     st_toggle_row(x + 20, y + 34, w - 48, ST_ID_SEC_CONFIRM,
@@ -1127,8 +1137,8 @@ static void st_security(int x, int y, int w)
                   "XDG autostart",
                   "Launch ~/.config/autostart and /etc/xdg/autostart entries.",
                   autostart);
-    st_small(x + 20, y + 190,
-             "Scanning is provided by the existing Rust security core.",
+    st_small(x + 20, y + 186,
+             "Permissions, trust, policy and audit live in Security Center.",
              st_muted());
 }
 

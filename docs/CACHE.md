@@ -25,7 +25,7 @@ owner module ──register(name, release)──►  engine (8 fixed slots)
 
 The C ABI is byte-for-byte the one in `src/cache.h`; `extern "C"` symbols are
 exported from the Rust static library and every existing caller
-(`src/fm.c`, `src/security/scanner.c`, `src/main.c`, tests) is unchanged.
+(`src/fm.c`, `src/main.c`, tests) is unchanged.
 
 `src/cache.c` is kept as the reference oracle for the equivalence test. Its
 symbols are renamed at compile time (`-Dxenus_cache_*=xenus_cache_ref_*`,
@@ -43,8 +43,8 @@ into one test binary.
   10 s (`CLOCK_MONOTONIC`). It is called from the existing `poll()` loop; the
   engine has no thread, timer or fd of its own.
 * **Eviction**: only entries the owner marked `releasable` and that hold
-  non-zero bytes are released. Non-releasable data (open file manager, live
-  scan) is never touched.
+  non-zero bytes are released. Non-releasable data (for example an open file
+  manager view) is never touched.
 * **Invalidation**: `xenus_cache_unregister()` drops the slot; `set()` with
   zero bytes makes it ineligible. A release callback may re-enter the engine
   and unregister/re-register any slot — the current pass revalidates

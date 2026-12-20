@@ -106,10 +106,9 @@ APISRC = src/api/common.c src/api/config.c \
          src/config_channels.c \
          src/core/ucore_log.c src/core/auth.c \
          src/bios/bios_config.c \
-         src/security/core.c src/security/scanner.c src/security/policy.c \
+         src/security/core.c src/security/store.c \
          src/security/audit.c src/security/capability.c \
-         src/security/sandbox.c src/security/bait.c \
-         src/security/mirage.c src/security/resource.c
+         src/security/sandbox.c src/security/resource.c
 APIOBJ = $(patsubst %.c,$(OBJDIR)/%.o,$(APISRC))
 APILIB = $(OBJDIR)/libxenusapp.a
 

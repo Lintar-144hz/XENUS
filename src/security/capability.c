@@ -1,17 +1,10 @@
 /*
- * XENUS Security Layer - capabilities, permission checks and process
- * restrictions.
+ * XENUS Security Center - capability access control.
  *
- * Capabilities are per-subject bit masks ("plugin:example", "app:foo",
- * ...).  Unknown subjects hold nothing, so every check fails closed and is
- * audited as CAPABILITY_DENIED.
- *
- * xenus_security_restrict_self() applies real kernel knobs (no_new_privs,
- * zero core dumps) to the calling process.  It is the first building block
- * for future plugin subprocess isolation - the session itself is not
- * restricted by default, and no sandbox is claimed before one exists.
+ * Capabilities are per-subject bit masks.  Unknown subjects hold nothing,
+ * and every check is fail-closed.  In-process checks are policy-level
+ * mediation; kernel enforcement only comes from the sandbox tier.
  */
-#define _DEFAULT_SOURCE
 #include <xenus/security.h>
 
 #include "security_internal.h"
@@ -20,16 +13,6 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
-
-#define SUBJ_LEN 40
-
-typedef struct {
-    int used;
-    char name[SUBJ_LEN];
-    uint32_t caps;
-} subject_t;
-
-static subject_t subjects[XENUS_CAP_SUBJECTS];
 
 static const struct {
     const char *name;
@@ -47,82 +30,67 @@ static const struct {
     { "plugin.load", XENUS_CAP_PLUGIN_LOAD }
 };
 
-static subject_t *find_subject(const char *name)
-{
-    int i;
-
-    for (i = 0; i < XENUS_CAP_SUBJECTS; i++) {
-        if (subjects[i].used && strcmp(subjects[i].name, name) == 0)
-            return &subjects[i];
-    }
-    return NULL;
-}
-
-static void deny(const char *subject, uint32_t caps, const char *why)
-{
-    xenus__stats()->denied++;
-    xenus_audit_log(XENUS_AUDIT_CAPABILITY_DENIED, subject, 0, why);
-    (void)caps;
-}
-
 int xenus_security_grant(const char *subject, uint32_t caps)
 {
-    int free_slot = -1;
-    int i;
+    int rc;
 
-    if (!subject || !*subject || strlen(subject) >= SUBJ_LEN || caps == 0)
+    if (!subject || !*subject || caps == 0)
         return XENUS_ERR_ARG;
-    for (i = 0; i < XENUS_CAP_SUBJECTS; i++) {
-        if (!subjects[i].used) {
-            if (free_slot < 0)
-                free_slot = i;
-            continue;
-        }
-        if (strcmp(subjects[i].name, subject) == 0) {
-            subjects[i].caps |= caps;
-            return XENUS_OK;
-        }
-    }
-    if (free_slot < 0)
-        return XENUS_ERR_FULL;
-    subjects[free_slot].used = 1;
-    snprintf(subjects[free_slot].name, sizeof(subjects[free_slot].name),
-             "%.*s", SUBJ_LEN - 1, subject);
-    subjects[free_slot].caps = caps;
-    return XENUS_OK;
+    rc = xenus__subject_store_add(subject, caps, 0, 0);
+    if (rc == XENUS_OK)
+        xenus_audit_log(XENUS_AUDIT_CAPABILITY_GRANTED, subject, 0,
+                        "capabilities granted");
+    return rc;
 }
 
 int xenus_security_revoke(const char *subject, uint32_t caps)
 {
-    subject_t *s;
+    int rc;
 
-    if (!subject || !*subject)
+    if (!subject || !*subject || caps == 0)
         return XENUS_ERR_ARG;
-    s = find_subject(subject);
-    if (!s)
-        return XENUS_ERR_NOT_FOUND;
-    s->caps &= ~caps;
-    return XENUS_OK;
+    rc = xenus__subject_store_add(subject, 0, 1, caps);
+    if (rc == XENUS_OK)
+        xenus_audit_log(XENUS_AUDIT_PERMISSION_CHANGED, subject, 0,
+                        "capabilities revoked");
+    return rc;
+}
+
+int xenus_security_set_capabilities(const char *subject, uint32_t caps)
+{
+    int rc;
+
+    if (!subject || !*subject || (caps & ~(uint32_t)0x3ffu) != 0)
+        return XENUS_ERR_ARG;
+    rc = xenus__subject_store_set(subject, caps);
+    if (rc == XENUS_OK)
+        xenus_audit_log(XENUS_AUDIT_PERMISSION_CHANGED, subject, 0,
+                        "capability set updated");
+    return rc;
 }
 
 int xenus_security_has(const char *subject, uint32_t caps)
 {
-    subject_t *s;
+    uint32_t have = 0;
 
     if (!subject || !*subject || caps == 0)
         return 0;
-    s = find_subject(subject);
-    return s && (s->caps & caps) == caps;
+    if (xenus__subject_caps(subject, &have) != XENUS_OK)
+        return 0;
+    return (have & caps) == caps;
 }
 
 int xenus_security_check(const char *subject, uint32_t caps)
 {
     if (!subject || !*subject || caps == 0) {
-        deny(subject ? subject : "-", caps, "invalid capability request");
+        xenus_audit_log(XENUS_AUDIT_CAPABILITY_DENIED,
+                        subject ? subject : "-", 0,
+                        "invalid capability request");
         return XENUS_ERR;
     }
-    if ((xenus_security_has(subject, caps) & 1) == 0) {
-        deny(subject, caps, "capability not granted");
+    if (!xenus_security_has(subject, caps)) {
+        xenus_audit_log(XENUS_AUDIT_CAPABILITY_DENIED, subject, 50,
+                        "capability not granted");
         return XENUS_ERR;
     }
     return XENUS_OK;
@@ -154,18 +122,11 @@ const char *xenus_capability_name(uint32_t cap)
     return "mixed";
 }
 
-/*
- * Per-capability enforcement honesty (single bit only).
- * Kernel-enforced = denied by seccomp/nnp/mount/rlimit inside a FULL
- * sandboxed child when the probe says AVAILABLE.  Everything checked
- * only in-process is BYPASSABLE by direct syscall and must be labelled
- * POLICY-LEVEL ONLY.  Unknown/multi-bit inputs are never overstated.
- */
 const char *xenus_capability_enforcement(uint32_t cap)
 {
     xenus_security_features_t f;
-    int bits = 0;
     uint32_t v = cap;
+    int bits = 0;
 
     if (cap == XENUS_CAP_NONE)
         return "none";
@@ -179,14 +140,12 @@ const char *xenus_capability_enforcement(uint32_t cap)
     switch (cap) {
     case XENUS_CAP_NET:
     case XENUS_CAP_SPAWN:
-        /* FULL tier seccomp denies non-unix sockets + clone/fork */
         if (f.seccomp == XENUS_FEATURE_AVAILABLE)
             return "KERNEL-ENFORCED";
         return "POLICY-LEVEL ONLY";
     case XENUS_CAP_FS_READ:
     case XENUS_CAP_FS_WRITE:
     case XENUS_CAP_FS_EXEC:
-        /* mount-ns hiding when fs probe passes, else rlimit/seccomp */
         if (f.fs == XENUS_FEATURE_AVAILABLE &&
             f.seccomp == XENUS_FEATURE_AVAILABLE)
             return "KERNEL-ENFORCED";
@@ -194,13 +153,6 @@ const char *xenus_capability_enforcement(uint32_t cap)
             f.no_new_privs == XENUS_FEATURE_AVAILABLE)
             return "LIMITED";
         return "POLICY-LEVEL ONLY";
-    case XENUS_CAP_FS_WATCH:
-    case XENUS_CAP_CONFIG:
-    case XENUS_CAP_AUDIT:
-    case XENUS_CAP_DEVICE:
-    case XENUS_CAP_PLUGIN_LOAD:
-        /* userspace mediation only: bypassable via direct syscall */
-        return "BYPASSABLE";
     default:
         return "BYPASSABLE";
     }
@@ -213,11 +165,9 @@ int xenus_security_restrict_self(void)
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         ok = 0;
-
     rl.rlim_cur = 0;
     rl.rlim_max = 0;
     if (setrlimit(RLIMIT_CORE, &rl) != 0)
         ok = 0;
-
     return ok ? XENUS_OK : XENUS_ERR;
 }

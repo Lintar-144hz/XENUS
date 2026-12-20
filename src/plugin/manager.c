@@ -59,9 +59,7 @@ static void drop_caps(plugin_entry_t *e)
     if (!e->loaded.name[0])
         return;
     plugin_subject(e->loaded.name, subject, sizeof(subject));
-    if (xenus_security_revoke(subject, 0xffffffffu) == XENUS_OK)
-        xenus_audit_log(XENUS_AUDIT_CAPABILITY_DENIED, subject, 0,
-                       "capabilities revoked on unload");
+    (void)xenus_security_revoke(subject, 0xffffffffu);
 }
 static int mgr_initialized;
 static char search_path[768];
@@ -311,13 +309,14 @@ int xenus_plugins_load(const char *path)
     if (e->state == XENUS_PLUGIN_LOADED || e->state == XENUS_PLUGIN_RUNNING)
         return XENUS_ERR_STATE;
 
-    { /* security gate: path safety, scan, trust, policy */
-        xenus_scan_result_t sres;
+    { /* security gate: path safety, trust, policy */
+        char reason[160];
         char msg[192];
 
-        if (xenus_security_check_plugin(gpath, &sres) != XENUS_OK) {
+        if (xenus_security_check_plugin(gpath, reason, sizeof(reason)) !=
+            XENUS_OK) {
             snprintf(msg, sizeof(msg), "security: %s",
-                     sres.detail[0] ? sres.detail : "plugin rejected");
+                     reason[0] ? reason : "plugin rejected");
             fail_entry(e, idx, XENUS_ERR, msg, "rejected by security");
             return XENUS_ERR;
         }
@@ -345,9 +344,7 @@ int xenus_plugins_load(const char *path)
     plugin_subject(e->loaded.name, subject, sizeof(subject));
     trust = xenus_trust_get(gpath);
     if (trust == XENUS_TRUST_TRUSTED) {
-        if (xenus_security_grant(subject, XENUS_CAP_PLUGIN_DEFAULT) == XENUS_OK)
-            xenus_audit_log(XENUS_AUDIT_CAPABILITY_GRANTED, subject, 0,
-                           "plugin defaults");
+        (void)xenus_security_grant(subject, XENUS_CAP_PLUGIN_DEFAULT);
     } else {
         xenus_audit_log(XENUS_AUDIT_CAPABILITY_DENIED, subject, 0,
                        "untrusted plugin: no capabilities");

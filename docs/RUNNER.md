@@ -84,7 +84,7 @@ does not change; the registry is passive and never polls.
 
 The dialog stays a thin presentation layer: all process work belongs to the
 Rust runner. Before launching, it passes through the same
-`xenus_security_gate_exec()` policy used by the old command path. Only an
+`xenus_security_gate_exec()` gate used by the shell launch path. Only an
 `ALLOW` decision uses the direct runner; `RESTRICT`/`SANDBOX` targets keep the
 existing restricted compatibility path, and `DENY` is refused with a dialog.
 The `xenus run` CLI is an explicit terminal action comparable to invoking the

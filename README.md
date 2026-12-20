@@ -98,7 +98,7 @@ xenus
 - **Settings** (`Alt+I`) — eleven categories: Personalization, Display, Desktop, Input, Sound, Applications, System, Power & Network, Security, Android Integration, and About. Android Integration is explicitly marked as a later-phase placeholder; the other pages expose the current shell and system controls.
 - **Control Center** (`Alt+C`) — quick controls for appearance, sound, brightness, network/power capabilities, workspaces, session actions, and shortcuts to Settings/System Center. Unavailable hardware is shown as *not exposed* and is never simulated.
 - **System Center** (`Alt+X`) — UCore-backed overview, processes, applications, services, device information, and activity log.
-- **Security Center** (`Alt+S`) — protection mode, bounded scans, trust/policy controls, account protection, and audit log.
+- **Security Center** (`Alt+S`) — protection status, detected Linux/Android/PRoot mechanisms, application trust registry, per-app permissions, access-control policy, screen-lock account protection, and audit log.
 - **Notification Center** (`Alt+N`) — history from the App API notification ring, unread state, Do Not Disturb, clear-all, and expiry handling.
 - **Clipboard history** (`Alt+V`) — real X11 `CLIPBOARD` selection owner with TARGETS/UTF8_STRING/TEXT/STRING support and a bounded history surface.
 - **System tray** — owns `_NET_SYSTEM_TRAY_S<screen>`, answers `SYSTEM_TRAY_REQUEST_DOCK`, reparents icons into an XEmbed host, and handles icon unmap/destroy inside the existing event loop.
@@ -110,7 +110,7 @@ xenus
 - **Universal Application Runner** — `xenus run` resolves PATH, absolute, or relative executables and executes with direct `fork` + `execv`. Arguments are preserved without implicit shell expansion unless `--shell` or `!` is explicitly requested.
 - **UCore** — dependency-free Rust runtime for `/proc` and `/sys` snapshots, process calculations, events, notifications, cache registry, DNS codec, application registry, and hardware probing. It is linked into the desktop and exposed over a versioned C ABI.
 - **Typed configuration** — legacy `key=value` configuration remains supported. The Config Manager adds schema validation, layered defaults/system/user resolution, merge-preserving saves, and namespaced channels (`xenus.session`, `xenus.panel`, `xenus.keyboard`, `xenus.display`, `xenus.security`, `xenus.notifications`, `xenus.wallpaper`).
-- **Fail-closed launch security** — spawn gate, SHA-256 scanning, trust store, capability policy, verified sandbox tiers, `RLIMIT_DATA` ceiling, plugin ABI/trust checks, audit ring, and advisory bait/mirage detection.
+- **Fail-closed launch security** — exec and plugin gates, persistent app trust registry, default-deny capability policy, verified sandbox tiers, `RLIMIT_DATA` ceiling, plugin ABI/trust checks, and audit ring. Mechanism probes detect seccomp, `no_new_privs`, rlimits, mount namespaces, AppArmor, filesystem permissions, UID/GID, Android and PRoot; unsupported controls are never reported active.
 - **HAL (standalone)** — C11 hardware abstraction library for GPU, Bluetooth, and audio with Linux/Android backends. It builds and tests independently but is **not linked into the desktop yet**.
 - **XENUS BIOS / X-FIRM** — standalone `xenus-bios` setup UI and `xfirm` launcher for display startup and recovery, independent of the desktop and UCore.
 - **Native installer** — atomic installs, modes, checksummed manifest, reinstall/repair, and safe uninstall that preserves user data and locally modified files.
@@ -170,6 +170,7 @@ xenus/
 │   ├── RUNNER.md              Universal Application Runner
 │   ├── UCORE.md               UCore runtime, snapshots, events, hardware
 │   ├── XENUS_APP_API.md       App API, event bus, windows, plugins
+│   ├── SECURITY.md            Security Center architecture and limitations
 │   ├── XFCE_REFERENCE.md      XFCE reference mapping and licensing policy
 │   ├── xenus.1                manual page
 │   └── screenshots/           genuine documentation screenshots
@@ -179,7 +180,7 @@ xenus/
 │   ├── clipboard.h  fm_ops.h  session.h  tray.h  wallpaper.h
 │   ├── notification_service.h  panel_modules.h  status.h
 │   ├── net.h  runner.h  ucore.h  safe.h  bios.h
-│   └── security.h  security_bait.h  security_mirage.h  security_resource.h
+│   └── security.h  security_resource.h
 ├── plugins/example/           example App API plugin
 ├── packaging/
 │   ├── xenus.desktop          X session desktop entry
@@ -227,7 +228,7 @@ xenus/
 │   ├── api/                   App API static library sources
 │   ├── plugin/                plugin loader and manager
 │   ├── core/                  authentication and UCore log shim
-│   ├── security/              scanner, trust, policy, sandbox, audit, decoys
+│   ├── security/              gates, persistent store, capabilities, sandbox, audit
 │   ├── bios/                  standalone BIOS engine, probe, UI and xfirm
 │   ├── recovery/              xrecovery CLI
 │   └── util.c                 logging, spawning, colour and text helpers
@@ -240,7 +241,7 @@ xenus/
 
 ### Process and event model
 
-The desktop runs one X11 connection in one process and one thread. The main loop polls the X socket and optional `security`/D-Bus notification descriptors, then flushes X requests and computes a timeout from the next motion frame, clock tick, auth timeout, or notification expiry. There is no worker pool, no resident daemon, and no background timer thread.
+The desktop runs one X11 connection in one process and one thread. The main loop polls the X socket and optional D-Bus notification descriptor, then flushes X requests and computes a timeout from the next motion frame, clock tick, auth timeout, or notification expiry. There is no worker pool, no resident daemon, no security watcher, and no background timer thread.
 
 ```mermaid
 flowchart LR
@@ -273,7 +274,7 @@ The user configuration lives at `~/.config/xenus/config` (or the path passed wit
 
 ### Security model
 
-Security is in-process and fail-closed: if a check cannot complete, the application is not started and the decision is logged. The launch path resolves the executable, scans it, checks trust, evaluates capability policy, selects and verifies a sandbox tier, then executes through the runner. The sandbox is a launch-policy and resource-limit layer, not a container: sandboxed applications still run as the same user, and core X11 provides no per-client isolation while they are running. Bait and Mirage are advisory only and never treated as security boundaries.
+Security is fail-closed: if a check cannot complete, the launch is refused and the decision is logged. The launch path resolves the executable, checks the trust registry and capability policy, selects and verifies a sandbox tier, then executes. The sandbox is a launch-policy and resource-limit layer, not a container: sandboxed applications still run as the same user, in-process capability checks are policy-level, and core X11 provides no per-client isolation while they are running. The Security Center probes Linux/Android/PRoot mechanisms at runtime and never reports an unsupported control as active. The legacy on-access scanner and Bait/Mirage decoys were removed; see [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 

@@ -62,7 +62,6 @@ static int define_channels(void)
     };
     static const xenus_cfg_spec_t security[] = {
         { "lock_timeout", XENUS_CFG_INT, "0", 0, 3600, 0, NULL },
-        { "scan_mode", XENUS_CFG_STRING, "", 0, 0, 24, NULL },
         { "confirm_delete", XENUS_CFG_BOOL, "1", 0, 0, 0, NULL },
         { "remember_session", XENUS_CFG_BOOL, "0", 0, 0, 0, NULL }
     };

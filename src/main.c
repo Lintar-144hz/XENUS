@@ -22,8 +22,6 @@
 #include <xenus/event.h>
 #include <xenus/plugin.h>
 #include <xenus/security.h>
-#include <xenus/security_bait.h>
-#include <xenus/security_mirage.h>
 #include <xenus/security_resource.h>
 #include <xenus/ucore.h>
 #include <xenus/runner.h>
@@ -680,20 +678,9 @@ static void event_loop(void)
         notification_center_tick();
         auth_screen_tick();
 
-        if (xenus_security_pending()) {
-            xenus_security_pump();
-
-            if (xenus_bait_enabled())
-                xenus_bait_check();
-
-            security_gui_redraw();
-        }
-
-        struct pollfd pfds[3];
+        struct pollfd pfds[2];
         int np = 1;
-        int sec_idx = -1;
         int dbus_idx = -1;
-        int wfd;
         int dfd;
         int timeout;
         int rc;
@@ -734,14 +721,6 @@ static void event_loop(void)
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
 
-        wfd = xenus_security_watch_fd();
-        if (wfd >= 0) {
-            sec_idx = np;
-            pfds[sec_idx].fd = wfd;
-            pfds[sec_idx].events = POLLIN;
-            pfds[sec_idx].revents = 0;
-            np++;
-        }
         dfd = notification_service_fd();
         if (dfd >= 0) {
             dbus_idx = np;
@@ -752,7 +731,7 @@ static void event_loop(void)
         }
 
         /* If the X queue is still busy, poll without blocking. */
-        timeout = (processed == X_EVENT_BATCH || xenus_security_pending()) ? 0 : panel_timeout_ms();
+        timeout = (processed == X_EVENT_BATCH) ? 0 : panel_timeout_ms();
         {
             int mms = motion_timeout_ms();
 
@@ -781,25 +760,6 @@ static void event_loop(void)
             log_msg("X11 connection poll error: 0x%x",
                     (unsigned int)pfds[0].revents);
             break;
-        }
-
-        if (sec_idx >= 0) {
-            short errors = POLLERR | POLLHUP | POLLNVAL;
-
-            if (pfds[sec_idx].revents & errors) {
-                log_msg("security watcher poll error: 0x%x",
-                        (unsigned int)pfds[sec_idx].revents);
-                break;
-            }
-
-            if (pfds[sec_idx].revents & POLLIN) {
-                xenus_security_pump();
-
-                if (xenus_bait_enabled())
-                    xenus_bait_check();
-
-                security_gui_redraw();
-            }
         }
 
         if (dbus_idx >= 0 && (pfds[dbus_idx].revents & (POLLIN | POLLERR |
@@ -836,8 +796,6 @@ static void cleanup(void)
     security_gui_cleanup();
     text_editor_cleanup();
     xenus_core_shutdown();
-    xenus_bait_shutdown();
-    xenus_mirage_shutdown();
     xenus_security_shutdown();
     xenus_plugins_shutdown();
     xenus_net_shutdown();
@@ -1261,7 +1219,7 @@ int main(int argc, char **argv)
         log_msg("notifications: %s", notification_service_status());
 
 
-    xenus_security_init(NULL);        /* scanner + policy + audit + gate */
+    xenus_security_init(NULL);        /* trust + permissions + policy + audit */
 
     if (!bios_safe && xenus_plugins_init(NULL) == XENUS_OK) {
         xenus_plugins_discover();

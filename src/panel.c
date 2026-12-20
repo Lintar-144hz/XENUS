@@ -472,11 +472,10 @@ void panel_update(void)
                                       ui_red());
                 } else
                     ui_draw_shield(sc.panel, tx + 5, cy, 14,
-                                   xenus_security_get_scan_mode() ==
-                                           XENUS_SCAN_OFF
-                                       ? ui_dim(cfg.col_panel_fg,
-                                                cfg.col_panel_bg)
-                                       : ui_accent());
+                                   xenus_security_is_protected()
+                                       ? ui_accent()
+                                       : ui_dim(cfg.col_panel_fg,
+                                                cfg.col_panel_bg));
                 tx += TRAY_ICON_W;
             }
         }
