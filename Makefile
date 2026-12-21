@@ -103,7 +103,7 @@ OBJ = $(patsubst %.c,$(OBJDIR)/%.o,$(SRC))
 # the App API + plugin system: a static library shared by xenus and the tests
 APISRC = src/api/common.c src/api/config.c \
          src/api/notification.c src/api/window.c src/api/app.c src/api/net.c \
-         src/config_channels.c \
+         src/config_channels.c src/android_api.c \
          src/core/ucore_log.c src/core/auth.c \
          src/bios/bios_config.c \
          src/security/core.c src/security/store.c \
@@ -131,7 +131,8 @@ TESTBIN = tests/testclient tests/rootpixel tests/screenshot tests/api_test \
           tests/notification_service_test tests/wallpaper_test tests/fm_ops_test \
           tests/clipboard_test tests/status_test tests/net_dns_test \
           tests/apps_registry_test tests/spawn_argv_test \
-          tests/graphics_engine_test tests/graphics_prefs_test
+          tests/graphics_engine_test tests/graphics_prefs_test \
+          tests/android_api_test
 
 # The cache engine now lives in Rust (rust/ucore/src/cache.rs).  The C module
 # is kept unmodified as the equivalence/benchmark reference, with renamed
@@ -234,6 +235,11 @@ tests/cache_bench: tests/cache_bench.c src/cache.h $(CACHE_REF_OBJ) \
 
 bench-cache: tests/cache_bench
 	./tests/cache_bench
+
+tests/android_api_test: tests/android_api_test.c $(APILIB) $(UCORE_RLIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/android_api_test.c \
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(RUST_LIBS)
 
 tests/security_test: tests/security_test.c src/util.c $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/security_test.c \

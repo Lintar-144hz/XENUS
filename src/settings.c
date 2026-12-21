@@ -16,6 +16,7 @@
 #include "graphics/graphics_engine.h"
 #include <xenus/session.h>
 
+#include <xenus/android_api.h>
 #include <xenus/config_channels.h>
 #include <xenus/panel_modules.h>
 #include <xenus/security.h>
@@ -78,7 +79,12 @@ enum {
     ST_ID_NET_REFRESH = 280,
     ST_ID_SOUND_DETECT = 281,
     ST_ID_GOV_BASE = 290,
-    ST_ID_GRAPHICS_BASE = 300
+    ST_ID_GRAPHICS_BASE = 300,
+    ST_ID_ANDROID_REFRESH = 320,
+    ST_ID_ANDROID_BATTERY,
+    ST_ID_ANDROID_VOLUME,
+    ST_ID_ANDROID_VIBRATE,
+    ST_ID_ANDROID_POLICY_BASE = 330
 };
 
 enum {
@@ -109,6 +115,21 @@ static int st_hover = -1;
 static StHit st_hits[ST_MAX_HITS];
 static int st_nhits;
 static char st_status[200];
+static char st_android_msg[200];
+
+static const int st_android_sensitive[] = {
+    XENUS_ANDROID_SVC_MICROPHONE,
+    XENUS_ANDROID_SVC_LOCATION,
+    XENUS_ANDROID_SVC_CAMERA_INFO,
+    XENUS_ANDROID_SVC_CAMERA_PHOTO,
+    XENUS_ANDROID_SVC_SENSORS,
+    XENUS_ANDROID_SVC_CLIPBOARD_READ,
+    XENUS_ANDROID_SVC_WIFI_INFO,
+    XENUS_ANDROID_SVC_WIFI_SCAN,
+    XENUS_ANDROID_SVC_TELEPHONY_INFO
+};
+#define ST_ANDROID_SENSITIVE_COUNT \
+    ((int)(sizeof(st_android_sensitive) / sizeof(st_android_sensitive[0])))
 
 static char st_wall_path[ST_WALL_MAX][512];
 static char st_wall_name[ST_WALL_MAX][128];
@@ -1173,6 +1194,191 @@ static void st_about(int x, int y, int w)
              st_muted());
 }
 
+static void st_android_clean(char *dst, size_t size, const char *src)
+{
+    size_t n = 0;
+
+    if (!dst || size == 0)
+        return;
+    if (!src)
+        src = "";
+    while (*src && n + 1 < size) {
+        unsigned char c = (unsigned char)*src++;
+
+        if (c < 0x20 || c == 0x7f) {
+            if (c == '\n' || c == '\r' || c == '\t')
+                dst[n++] = ' ';
+            continue;
+        }
+        dst[n++] = (char)c;
+    }
+    dst[n] = '\0';
+}
+
+static void st_android_cb(int request_id, int service,
+                          const xenus_android_result_t *r, void *user)
+{
+    char detail[XENUS_ANDROID_ERROR_MAX];
+
+    (void)request_id;
+    (void)user;
+    if (!r)
+        return;
+    detail[0] = '\0';
+    if (r->status == XENUS_ANDROID_RESULT_SUCCESS) {
+        if (service == XENUS_ANDROID_SVC_BATTERY) {
+            static const char *const bstate[] = {
+                "unknown", "charging", "discharging", "full",
+                "not charging"
+            };
+            int bs = r->battery_status;
+
+            if (bs < 0 || bs > 4)
+                bs = 0;
+            snprintf(st_android_msg, sizeof(st_android_msg),
+                     "Battery: %d%% %s%s", r->battery_percent, bstate[bs],
+                     r->battery_plugged ? " / plugged" : "");
+        } else if (service == XENUS_ANDROID_SVC_AUDIO_VOLUME) {
+            snprintf(st_android_msg, sizeof(st_android_msg),
+                     "Audio output: %d%%%s", r->volume_percent,
+                     r->volume_muted ? " / muted" : "");
+        } else if (service == XENUS_ANDROID_SVC_VIBRATE) {
+            snprintf(st_android_msg, sizeof(st_android_msg),
+                     "Vibrate: request accepted by Termux:API.");
+        } else {
+            st_android_clean(detail, sizeof(detail), r->output);
+            snprintf(st_android_msg, sizeof(st_android_msg), "%s: %s",
+                     xenus_android_service_id(service),
+                     detail[0] ? detail : "OK");
+        }
+    } else if (r->status == XENUS_ANDROID_RESULT_CONSENT_REQUIRED) {
+        snprintf(st_android_msg, sizeof(st_android_msg),
+                 "Consent required for %s.",
+                 xenus_android_service_id(service));
+    } else {
+        st_android_clean(detail, sizeof(detail),
+                         r->error[0] ? r->error : r->output);
+        snprintf(st_android_msg, sizeof(st_android_msg), "%s: %s%s%.100s",
+                 xenus_android_service_id(service),
+                 xenus_android_result_name(r->status),
+                 detail[0] ? " - " : "", detail);
+    }
+    if (st_open && st_win)
+        st_draw();
+}
+
+static void st_android_submit(int service, const char *label,
+                              const xenus_android_params_t *params)
+{
+    int id;
+
+    snprintf(st_android_msg, sizeof(st_android_msg), "Requesting %s...",
+             label);
+    id = xenus_android_request(service, params, st_android_cb, NULL);
+    if (id < 0) {
+        snprintf(st_android_msg, sizeof(st_android_msg),
+                 "%s request rejected (busy, unavailable or invalid "
+                 "parameters).", label);
+    }
+    st_draw();
+}
+
+static void st_android(int x, int y, int w)
+{
+    const xenus_android_env_t *env = xenus_android_env();
+    xenus_android_service_info_t info;
+    char value[256];
+    int i;
+
+    /* Bridge / detection card. */
+    st_card(x, y, w, 104);
+    st_small(x + 20, y + 20, "TERMUX:API BRIDGE", st_muted());
+    st_button(x + w - 20 - 92, y + 8, 92, 24, "Refresh",
+              ST_ID_ANDROID_REFRESH, 0, 1);
+
+    snprintf(value, sizeof(value), "%s%s%s",
+             env->android ? "Android" : "Linux",
+             env->termux ? " + Termux" : "",
+             env->proot ? " + PRoot" : "");
+    st_small(x + 20, y + 42, "Platform", st_muted());
+    st_clip(x + 190, x + w - 20, y + 42, cfg.col_panel_fg, value);
+
+    snprintf(value, sizeof(value), "%d/%d helpers%s",
+             env->installed_services, XENUS_ANDROID_SVC_COUNT,
+             env->helper_found ? "" : " - unavailable");
+    st_small(x + 20, y + 61, "Services", st_muted());
+    st_clip(x + 190, x + w - 20, y + 61, cfg.col_panel_fg, value);
+
+    st_small_clip(x + 20, x + w - 20, y + 84, st_muted(),
+                  env->helper_found ? env->helper_dir : env->helper_error);
+
+    /* Live service probes + last async result. */
+    {
+        int ox = x;
+        int oy = y + 114;
+        xenus_android_service_info_t bi, vi, ti;
+        int bx = ox + w - 20 - 310;
+
+        st_card(ox, oy, w, 102);
+        st_small(ox + 20, oy + 20, "SERVICES", st_muted());
+        memset(&bi, 0, sizeof(bi));
+        memset(&vi, 0, sizeof(vi));
+        memset(&ti, 0, sizeof(ti));
+        (void)xenus_android_service_get(XENUS_ANDROID_SVC_BATTERY, &bi);
+        (void)xenus_android_service_get(XENUS_ANDROID_SVC_AUDIO_VOLUME, &vi);
+        (void)xenus_android_service_get(XENUS_ANDROID_SVC_VIBRATE, &ti);
+        st_button(bx, oy + 8, 98, 24, "Battery",
+                  ST_ID_ANDROID_BATTERY, 0, bi.available);
+        st_button(bx + 106, oy + 8, 98, 24, "Audio info",
+                  ST_ID_ANDROID_VOLUME, 0, vi.available);
+        st_button(bx + 212, oy + 8, 98, 24, "Vibrate",
+                  ST_ID_ANDROID_VIBRATE, 0, ti.available);
+        if (env->api_app == 1) {
+            st_small_clip(ox + 20, ox + w - 20, oy + 42, st_muted(),
+                          "Termux:API app visible; Android permissions are "
+                          "learned from real API responses.");
+        } else {
+            st_small_clip(ox + 20, ox + w - 20, oy + 42, st_muted(),
+                          "Termux:API app not visible from PRoot; API "
+                          "responses still report missing permissions.");
+        }
+        st_small_clip(ox + 20, ox + w - 20, oy + 64, st_muted(),
+                      "Battery, audio and vibration use non-blocking "
+                      "background requests.");
+        st_small_clip(ox + 20, ox + w - 20, oy + 86, ui_yellow(),
+                      st_android_msg[0] ? st_android_msg :
+                      "No service request sent yet.");
+    }
+
+    /* Sensitive access policy toggles (persisted, default ASK). */
+    {
+        int oy = y + 226;
+
+        st_card(x, oy, w, 146);
+        st_small(x + 20, oy + 20, "SENSITIVE ACCESS - USER POLICY",
+                 st_muted());
+        for (i = 0; i < ST_ANDROID_SENSITIVE_COUNT; i++) {
+            int svc = st_android_sensitive[i];
+            int col = i / 5;
+            int row = i % 5;
+            int col_w = (w - 40 - 12) / 2;
+            int cx = x + 20 + col * (col_w + 12);
+            int ry = oy + 34 + row * 21;
+            int pol = xenus_android_get_policy(svc);
+            static const char *const pname[] = { "Ask", "Allow", "Deny" };
+
+            (void)xenus_android_service_get(svc, &info);
+            st_small_clip(cx, cx + col_w - 62, ry + 14, st_muted(),
+                          info.label ? info.label :
+                          xenus_android_service_id(svc));
+            st_button(cx + col_w - 58, ry, 58, 20,
+                      pname[pol >= 0 && pol <= 2 ? pol : 0],
+                      ST_ID_ANDROID_POLICY_BASE + i,
+                      pol == XENUS_ANDROID_POLICY_ALLOW, 1);
+        }
+    }
+}
+
 static void st_placeholder(int x, int y, int w)
 {
     int card_h = 176;
@@ -1237,6 +1443,8 @@ static void st_content(void)
         st_powernet(x, y, w);
     else if (st_page == ST_PAGE_SECURITY)
         st_security(x, y, w);
+    else if (st_page == ST_PAGE_ANDROID)
+        st_android(x, y, w);
     else if (st_page == ST_PAGE_ABOUT)
         st_about(x, y, w);
     else
@@ -1275,6 +1483,8 @@ static void st_select_page(int page)
         return;
     st_page = page;
     st_status[0] = '\0';
+    if (st_page == ST_PAGE_ANDROID)
+        xenus_android_refresh_detection();
     st_draw();
 }
 
@@ -1677,7 +1887,54 @@ static void st_action(int id)
         settings_hide();
         system_center_toggle();
         break;
+    case ST_ID_ANDROID_REFRESH:
+        xenus_android_refresh_detection();
+        st_set_status("Termux:API detection refreshed.");
+        st_draw();
+        break;
+    case ST_ID_ANDROID_BATTERY:
+        st_android_submit(XENUS_ANDROID_SVC_BATTERY, "battery", NULL);
+        break;
+    case ST_ID_ANDROID_VOLUME: {
+        xenus_android_params_t p;
+
+        memset(&p, 0, sizeof(p));
+        p.action = XENUS_ANDROID_ACT_GET;
+        st_android_submit(XENUS_ANDROID_SVC_AUDIO_VOLUME, "audio volume",
+                          &p);
+        break;
+    }
+    case ST_ID_ANDROID_VIBRATE: {
+        xenus_android_params_t p;
+
+        memset(&p, 0, sizeof(p));
+        p.value = 120;
+        st_android_submit(XENUS_ANDROID_SVC_VIBRATE, "vibration", &p);
+        break;
+    }
     default:
+        if (id >= ST_ID_ANDROID_POLICY_BASE &&
+            id < ST_ID_ANDROID_POLICY_BASE + ST_ANDROID_SENSITIVE_COUNT) {
+            int svc = st_android_sensitive[id - ST_ID_ANDROID_POLICY_BASE];
+            int cur = xenus_android_get_policy(svc);
+            int next = cur == XENUS_ANDROID_POLICY_ASK
+                ? XENUS_ANDROID_POLICY_ALLOW
+                : cur == XENUS_ANDROID_POLICY_ALLOW
+                ? XENUS_ANDROID_POLICY_DENY : XENUS_ANDROID_POLICY_ASK;
+
+            if (xenus_android_set_policy(svc, next) != XENUS_ANDROID_OK) {
+                snprintf(st_android_msg, sizeof(st_android_msg),
+                         "Policy for %s not saved.",
+                         xenus_android_service_id(svc));
+            } else {
+                snprintf(st_android_msg, sizeof(st_android_msg),
+                         "%s access set to %s.",
+                         xenus_android_service_id(svc),
+                         xenus_android_policy_name(next));
+            }
+            st_draw();
+            break;
+        }
         if (id >= ST_ID_WALL_ITEM_BASE &&
             id < ST_ID_WALL_ITEM_BASE + ST_WALL_ROWS) {
             int idx = st_wall_page * ST_WALL_ROWS +
@@ -1720,6 +1977,7 @@ void settings_show(void)
     }
     settings_prefs_reload();
     st_input_cached = 0;
+    xenus_android_refresh_detection();
     wall_scan();
     st_status[0] = '\0';
     st_open = 1;

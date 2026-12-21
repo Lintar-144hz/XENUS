@@ -95,7 +95,7 @@ xenus
 
 - **File manager** (`Alt+E`) — Finder-inspired native file manager with sidebar, path field, live search, list columns, hidden files, rename, new folder, delete, copy/move operations, and context actions. Copy/move/delete operations use bounded `fm_ops` helpers with path validation.
 - **Text editor** — UTF-8 editor with a 4 MiB limit, cursor movement, status line, `Ctrl+S` save, and guarded close.
-- **Settings** (`Alt+I`) — eleven categories: Personalization, Display, Desktop, Input, Sound, Applications, System, Power & Network, Security, Android Integration, and About. Android Integration is explicitly marked as a later-phase placeholder; the other pages expose the current shell and system controls.
+- **Settings** (`Alt+I`) — eleven categories: Personalization, Display, Desktop, Input, Sound, Applications, System, Power & Network, Security, Android Integration, and About. Android Integration shows the live Termux:API bridge, non-blocking battery/audio/vibrate probes, and persistent consent policy for sensitive Android services; unsupported helpers or permissions are reported as unavailable.
 - **Control Center** (`Alt+C`) — quick controls for appearance, sound, brightness, network/power capabilities, workspaces, session actions, and shortcuts to Settings/System Center. Unavailable hardware is shown as *not exposed* and is never simulated.
 - **System Center** (`Alt+X`) — UCore-backed overview, processes, applications, services, device information, and activity log.
 - **Security Center** (`Alt+S`) — protection status, detected Linux/Android/PRoot mechanisms, application trust registry, per-app permissions, access-control policy, screen-lock account protection, and audit log.
@@ -111,6 +111,7 @@ xenus
 - **UCore** — dependency-free Rust runtime for `/proc` and `/sys` snapshots, process calculations, events, notifications, cache registry, DNS codec, application registry, and hardware probing. It is linked into the desktop and exposed over a versioned C ABI.
 - **Typed configuration** — legacy `key=value` configuration remains supported. The Config Manager adds schema validation, layered defaults/system/user resolution, merge-preserving saves, and namespaced channels (`xenus.session`, `xenus.panel`, `xenus.keyboard`, `xenus.display`, `xenus.security`, `xenus.notifications`, `xenus.wallpaper`).
 - **Fail-closed launch security** — exec and plugin gates, persistent app trust registry, default-deny capability policy, verified sandbox tiers, `RLIMIT_DATA` ceiling, plugin ABI/trust checks, and audit ring. Mechanism probes detect seccomp, `no_new_privs`, rlimits, mount namespaces, AppArmor, filesystem permissions, UID/GID, Android and PRoot; unsupported controls are never reported active.
+- **Android API (Termux:API bridge)** — one centralized asynchronous service layer (`include/xenus/android_api.h`) for battery, audio volume/player, microphone, notification, vibration, Wi-Fi/network, location, camera, sensors, clipboard, toast, torch, TTS, brightness and telephony info. Helpers are direct-exec’d from PRoot with `PREFIX`/`PATH`; timeouts, JSON/error responses, helper availability and Android permissions are checked, and sensitive services require default-ask user consent persisted in `~/.config/xenus/android-api/permissions.conf`. See [docs/ANDROID_API.md](docs/ANDROID_API.md).
 - **HAL (standalone)** — C11 hardware abstraction library for GPU, Bluetooth, and audio with Linux/Android backends. It builds and tests independently but is **not linked into the desktop yet**.
 - **XENUS BIOS / X-FIRM** — standalone `xenus-bios` setup UI and `xfirm` launcher for display startup and recovery, independent of the desktop and UCore.
 - **Native installer** — atomic installs, modes, checksummed manifest, reinstall/repair, and safe uninstall that preserves user data and locally modified files.
@@ -164,6 +165,7 @@ xenus/
 ├── config/
 │   └── xenus-config.sample    annotated configuration template
 ├── docs/
+│   ├── ANDROID_API.md         Termux:API bridge, services and permissions
 │   ├── BIOS.md                XENUS BIOS / X-FIRM and recovery
 │   ├── CACHE.md               Rust bounded cache engine and C reference
 │   ├── INSTALL.md             native installation and safe uninstall
@@ -180,7 +182,8 @@ xenus/
 │   ├── clipboard.h  fm_ops.h  session.h  tray.h  wallpaper.h
 │   ├── notification_service.h  panel_modules.h  status.h
 │   ├── net.h  runner.h  ucore.h  safe.h  bios.h
-│   └── security.h  security_resource.h
+│   ├── android_api.h  security.h  security_resource.h
+│   └── ...
 ├── plugins/example/           example App API plugin
 ├── packaging/
 │   ├── xenus.desktop          X session desktop entry
@@ -241,7 +244,7 @@ xenus/
 
 ### Process and event model
 
-The desktop runs one X11 connection in one process and one thread. The main loop polls the X socket and optional D-Bus notification descriptor, then flushes X requests and computes a timeout from the next motion frame, clock tick, auth timeout, or notification expiry. There is no worker pool, no resident daemon, no security watcher, and no background timer thread.
+The desktop runs one X11 connection in one process and one thread. The main loop polls the X socket, optional D-Bus notification descriptor and active Android API helper pipes, then flushes X requests and computes a timeout from the next motion frame, clock tick, auth timeout, notification expiry, or Android request deadline. There is no worker pool, no resident daemon, no security watcher, and no background timer thread.
 
 ```mermaid
 flowchart LR
@@ -521,6 +524,7 @@ Headless suites are built by `make` and can be run directly:
 ./tests/memory_safety_test
 ./tests/graphics_engine_test
 ./tests/graphics_prefs_test
+./tests/android_api_test
 ./tests/api_test build/plugins/libxenus-example.so \
     build/plugins/test-badver.so build/plugins/test-failinit.so
 ./tests/security_test build/plugins/libxenus-example.so

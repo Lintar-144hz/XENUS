@@ -23,6 +23,7 @@
 #include <xenus/plugin.h>
 #include <xenus/security.h>
 #include <xenus/security_resource.h>
+#include <xenus/android_api.h>
 #include <xenus/ucore.h>
 #include <xenus/runner.h>
 
@@ -678,7 +679,7 @@ static void event_loop(void)
         notification_center_tick();
         auth_screen_tick();
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[2 + XENUS_ANDROID_MAX_POLLFDS];
         int np = 1;
         int dbus_idx = -1;
         int dfd;
@@ -729,6 +730,8 @@ static void event_loop(void)
             pfds[dbus_idx].revents = 0;
             np++;
         }
+        np += xenus_android_pollfds(&pfds[np],
+                                    (int)(sizeof(pfds) / sizeof(pfds[0])) - np);
 
         /* If the X queue is still busy, poll without blocking. */
         timeout = (processed == X_EVENT_BATCH) ? 0 : panel_timeout_ms();
@@ -743,6 +746,12 @@ static void event_loop(void)
 
             if (ats >= 0 && (timeout < 0 || ats < timeout))
                 timeout = ats;
+        }
+        {
+            int at = xenus_android_timeout_ms();
+
+            if (at >= 0 && (timeout < 0 || at < timeout))
+                timeout = at;
         }
         if (notification_service_ready() &&
             (timeout < 0 || timeout > 1000))
@@ -768,6 +777,7 @@ static void event_loop(void)
         else if (notification_service_ready())
             notification_service_tick();
 
+        xenus_android_tick();
         motion_tick();
         panel_tick();
         dock_tick();
@@ -796,6 +806,7 @@ static void cleanup(void)
     security_gui_cleanup();
     text_editor_cleanup();
     xenus_core_shutdown();
+    xenus_android_shutdown();
     xenus_security_shutdown();
     xenus_plugins_shutdown();
     xenus_net_shutdown();
@@ -1220,6 +1231,7 @@ int main(int argc, char **argv)
 
 
     xenus_security_init(NULL);        /* trust + permissions + policy + audit */
+    xenus_android_init(NULL);         /* Termux:API bridge + stored permissions */
 
     if (!bios_safe && xenus_plugins_init(NULL) == XENUS_OK) {
         xenus_plugins_discover();
