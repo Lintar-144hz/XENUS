@@ -64,6 +64,9 @@ int main(void)
     CHECK(rw == 960 && rh == 768, "adaptive lowers 1280x1024 to 3/4");
     graphics_engine_render_size(1280, 1024, 1, &rw, &rh);
     CHECK(rw == 640 && rh == 512, "adaptive moving step");
+    CHECK(graphics_engine_feature_active(GE_FEATURE_ADAPTIVE_RESOLUTION) == 1 &&
+          graphics_engine_feature_active(GE_FEATURE_SPATIAL_UPSCALING) == 1,
+          "reduced canvas and upscaler activate as one pair");
     CHECK(graphics_engine_upscale_rgba(src, 2, 2, dst, 4, 4) == 0,
           "bilinear upscale succeeds");
     CHECK(pixel(dst, 4, 0, 0) == 0x000000UL, "top-left preserved");
@@ -78,8 +81,23 @@ int main(void)
           "same-size path is exact copy");
     CHECK(graphics_engine_upscale_rgba(NULL, 2, 2, dst, 4, 4) != 0,
           "null source rejected");
+    {
+        uint8_t odd_src[3 * 2 * 4];
+        uint8_t odd_dst[5 * 4 * 4];
+        uint32_t solid = 0x112233UL;
+        int i;
+
+        for (i = 0; i < 3 * 2; i++)
+            memcpy(odd_src + (size_t)i * 4u, &solid, 4u);
+        memset(odd_dst, 0, sizeof(odd_dst));
+        CHECK(graphics_engine_upscale_rgba(odd_src, 3, 2, odd_dst, 5, 4) == 0,
+              "non-uniform dimensions upscale");
+        for (i = 0; i < 5 * 4; i++)
+            CHECK(pixel(odd_dst, 5, i % 5, i / 5) == solid,
+                  "solid image stays solid across odd output dimensions");
+    }
     CHECK(graphics_engine_frame_interval_ms() == 8,
-          "interpolation requests 8 ms subframes");
+          "higher-rate motion sampling requests 8 ms subframes");
 
     graphics_engine_pace_reset();
     CHECK(graphics_engine_pace_ready(100) == 1, "first frame ready");
@@ -94,6 +112,29 @@ int main(void)
     graphics_engine_pace_presented(1000);
     CHECK(graphics_engine_pace_timeout_ms(1000) == 8,
           "long stall resynchronises pacer");
+
+    /* Half-enabled wallpaper scaling is normalised away, never inert. */
+    g.enabled = 1;
+    g.adaptive_resolution = 1;
+    g.spatial_upscaling = 0;
+    graphics_engine_configure(&g);
+    want = *graphics_engine_config();
+    CHECK(want.adaptive_resolution == 0 && want.spatial_upscaling == 0,
+          "adaptive without upscaler is disabled");
+    CHECK(graphics_engine_feature_active(GE_FEATURE_ADAPTIVE_RESOLUTION) == 0 &&
+          graphics_engine_feature_active(GE_FEATURE_SPATIAL_UPSCALING) == 0,
+          "half pair reports inactive");
+    graphics_engine_render_size(1280, 1024, 0, &rw, &rh);
+    CHECK(rw == 1280 && rh == 1024, "half pair keeps native render size");
+    g.adaptive_resolution = 0;
+    g.spatial_upscaling = 1;
+    graphics_engine_configure(&g);
+    want = *graphics_engine_config();
+    CHECK(want.adaptive_resolution == 0 && want.spatial_upscaling == 0,
+          "upscaler without reduced canvas is disabled");
+    graphics_engine_render_size(1280, 1024, 0, &rw, &rh);
+    CHECK(rw == 1280 && rh == 1024,
+          "spatial-only pair keeps native render size");
 
     /* Master switch off must disable every feature immediately. */
     g.enabled = 0;

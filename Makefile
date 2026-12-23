@@ -81,6 +81,13 @@ UCORE_RS_SRC = $(wildcard $(UCORE_RS_DIR)/src/*.rs) $(UCORE_RS_DIR)/Cargo.toml \
 # native artifacts required by Rust's static libstd (glibc targets)
 RUST_LIBS = -lpthread -lm -lrt -lutil
 
+# Native multimedia engine (Rust, zero external crates): Image Viewer,
+# Video Player and Music Player drive the installed FFmpeg CLI directly.
+MEDIA_RS_DIR = rust/media
+MEDIA_RLIB   = $(MEDIA_RS_DIR)/target/release/libxenus_media.a
+MEDIA_RS_SRC = $(wildcard $(MEDIA_RS_DIR)/src/*.rs) \
+               $(MEDIA_RS_DIR)/Cargo.toml $(MEDIA_RS_DIR)/Cargo.lock
+
 # Native Installation Manager (Rust, no external crates).
 INSTALLER_RS_DIR = rust/installer
 INSTALLER_BIN    = $(INSTALLER_RS_DIR)/target/release/xenus-installer
@@ -97,7 +104,7 @@ SRC = src/main.c src/util.c src/ui.c src/config.c src/wm.c src/input.c \
       src/settings.c src/settings_prefs.c src/control_center.c src/notification_center.c src/auth_screen.c \
       src/motion.c src/overview.c src/winfx.c src/session.c src/tray.c src/panel_modules.c \
       src/notification_service.c src/wallpaper.c src/fm_ops.c src/clipboard.c src/status.c \
-      src/graphics/graphics_engine.c
+      src/audio_bridge.c src/media_viewer.c src/graphics/graphics_engine.c
 OBJ = $(patsubst %.c,$(OBJDIR)/%.o,$(SRC))
 
 # the App API + plugin system: a static library shared by xenus and the tests
@@ -132,7 +139,7 @@ TESTBIN = tests/testclient tests/rootpixel tests/screenshot tests/api_test \
           tests/clipboard_test tests/status_test tests/net_dns_test \
           tests/apps_registry_test tests/spawn_argv_test \
           tests/graphics_engine_test tests/graphics_prefs_test \
-          tests/android_api_test
+          tests/android_api_test tests/audio_bridge_test tests/media_api_test
 
 # The cache engine now lives in Rust (rust/ucore/src/cache.rs).  The C module
 # is kept unmodified as the equivalence/benchmark reference, with renamed
@@ -156,15 +163,25 @@ PLUGINS     = $(EXAMPLE_SO) $(BADVER_SO) $(FAILINIT_SO)
 
 all: $(BIN) $(TESTBIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN) $(INSTALLER_BIN)
 
-$(BIN): $(OBJ) $(APILIB) $(UCORE_RLIB)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) \
-		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+# Both Rust staticlibs embed the same rustc runtime; the only strong duplicate
+# definitions are rust_eh_personality (unused, panic=abort) and std's
+# ARGV_INIT_ARRAY (a constructor pointer). Allow the linker to coalesce them
+# so the multimedia engine stays an independent staticlib for other apps.
+$(BIN): $(OBJ) $(APILIB) $(UCORE_RLIB) $(MEDIA_RLIB)
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wl,--allow-multiple-definition -o $@ $(OBJ) \
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) $(MEDIA_RLIB) \
+		-Wl,--end-group \
 		$(LDLIBS) $(DBUS_LIBS) $(RUST_LIBS)
 
 $(UCORE_RLIB): $(UCORE_RS_SRC)
 	@mkdir -p $(dir $@)
 	$(CARGO) build --manifest-path $(UCORE_RS_DIR)/Cargo.toml \
 		$(UCORE_RS_FLAGS) --offline --locked
+
+$(MEDIA_RLIB): $(MEDIA_RS_SRC)
+	@mkdir -p $(dir $@)
+	$(CARGO) build --manifest-path $(MEDIA_RS_DIR)/Cargo.toml \
+		--release --offline --locked
 
 $(INSTALLER_BIN): $(INSTALLER_RS_SRC)
 	@mkdir -p $(dir $@)
@@ -241,6 +258,15 @@ tests/android_api_test: tests/android_api_test.c $(APILIB) $(UCORE_RLIB)
 		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
 		$(LDLIBS) $(RUST_LIBS)
 
+tests/audio_bridge_test: tests/audio_bridge_test.c src/audio_bridge.c \
+                         include/xenus/audio_bridge.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ \
+		tests/audio_bridge_test.c src/audio_bridge.c $(LDLIBS)
+
+tests/media_api_test: tests/media_api_test.c include/xenus/media.h $(MEDIA_RLIB)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/media_api_test.c \
+		$(MEDIA_RLIB) $(LDLIBS) $(RUST_LIBS)
+
 tests/security_test: tests/security_test.c src/util.c $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ tests/security_test.c \
 		src/util.c -Wl,--start-group $(APILIB) $(UCORE_RLIB) \
@@ -300,9 +326,11 @@ tests/status_test: tests/status_test.c src/status.c $(APILIB) $(UCORE_RLIB)
 
 tests/graphics_engine_test: tests/graphics_engine_test.c \
                             src/graphics/graphics_engine.c \
-                            src/graphics/graphics_engine.h
+                            src/graphics/graphics_engine.h $(APILIB) $(UCORE_RLIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ \
-		tests/graphics_engine_test.c src/graphics/graphics_engine.c
+		tests/graphics_engine_test.c src/graphics/graphics_engine.c \
+		-Wl,--start-group $(APILIB) $(UCORE_RLIB) -Wl,--end-group \
+		$(LDLIBS) $(DBUS_LIBS) $(RUST_LIBS)
 
 tests/graphics_prefs_test: tests/graphics_prefs_test.c \
                            $(OBJDIR)/src/settings_prefs.o $(OBJDIR)/src/config.o \
@@ -423,6 +451,8 @@ test: $(BIN) $(TESTBIN) hal $(INSTALLER_BIN)
 	@echo "== XENUS Graphics Engine tests =="
 	./tests/graphics_engine_test
 	./tests/graphics_prefs_test
+	@echo "== XENUS native media tests =="
+	./tests/media_api_test
 	@echo "== XENUS App API tests =="
 	./tests/api_test $(EXAMPLE_SO) $(BADVER_SO) $(FAILINIT_SO)
 	@echo "== XENUS security boundary tests =="
@@ -461,7 +491,8 @@ uninstall: $(INSTALLER_BIN)
 
 clean:
 	rm -f tests/cache_equiv_test tests/cache_bench
-	rm -rf $(OBJDIR) $(DEBUGDIR) $(UCORE_RS_DIR)/target $(INSTALLER_RS_DIR)/target
+	rm -rf $(OBJDIR) $(DEBUGDIR) $(UCORE_RS_DIR)/target $(INSTALLER_RS_DIR)/target \
+		$(MEDIA_RS_DIR)/target
 	rm -f src/*.o $(BIN) $(DEBUGBIN) $(BIOSBIN) $(XFIRMBIN) $(XRECOVERYBIN) $(TESTBIN)
 	$(MAKE) -C $(HALDIR) clean
 

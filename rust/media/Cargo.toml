@@ -1,0 +1,26 @@
+[package]
+name = "xenus-media"
+version = "1.0.0"
+edition = "2021"
+description = "XENUS native multimedia engine (image decode, audio/video playback) over the C ABI"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "xenus_media"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+# No external crates: builds offline with the installed Rust toolchain.
+# FFmpeg/ffprobe are invoked directly (no shell) as the codec/demux backend.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

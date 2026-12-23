@@ -249,6 +249,9 @@ int taskbar_app_key(int i, char *out, size_t out_size)
         case TASK_APP_SYSTEM: snprintf(out, out_size, "xenus:system"); break;
         case TASK_APP_EDITOR: snprintf(out, out_size, "xenus:editor"); break;
         case TASK_APP_SETTINGS: snprintf(out, out_size, "xenus:settings"); break;
+        case TASK_APP_IMAGE: snprintf(out, out_size, "xenus:image"); break;
+        case TASK_APP_VIDEO: snprintf(out, out_size, "xenus:video"); break;
+        case TASK_APP_MUSIC: snprintf(out, out_size, "xenus:music"); break;
         default: snprintf(out, out_size, "xenus:%d", t->app_type); break;
         }
     }
@@ -335,6 +338,11 @@ void taskbar_activate(int i)
     case TASK_APP_SETTINGS:
         settings_show();
         break;
+    case TASK_APP_IMAGE:
+    case TASK_APP_VIDEO:
+    case TASK_APP_MUSIC:
+        media_ui_show_type(t->app_type);
+        break;
     default:
         break;
     }
@@ -356,6 +364,11 @@ void taskbar_minimize_entry(int i)
     case TASK_APP_SYSTEM: system_center_hide(); break;
     case TASK_APP_EDITOR: text_editor_hide(); break;
     case TASK_APP_SETTINGS: settings_hide(); break;
+    case TASK_APP_IMAGE:
+    case TASK_APP_VIDEO:
+    case TASK_APP_MUSIC:
+        media_ui_hide_type(t->app_type);
+        break;
     default: break;
     }
 }
@@ -418,6 +431,10 @@ void taskbar_quit(int i)
             text_editor_close();
         } else if (types[j] == TASK_APP_SETTINGS) {
             settings_close();
+        } else if (types[j] == TASK_APP_IMAGE ||
+                   types[j] == TASK_APP_VIDEO ||
+                   types[j] == TASK_APP_MUSIC) {
+            media_ui_close_type(types[j]);
         }
     }
 }
@@ -447,6 +464,11 @@ void taskbar_close(int i)
         break;
     case TASK_APP_SETTINGS:
         settings_close();
+        break;
+    case TASK_APP_IMAGE:
+    case TASK_APP_VIDEO:
+    case TASK_APP_MUSIC:
+        media_ui_close_type(t->app_type);
         break;
     default:
         break;

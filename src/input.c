@@ -458,6 +458,7 @@ void handle_key_press(XKeyEvent *ev)
             text_editor_key(ev);
             return;
         }
+        media_ui_key(ev);
         if (security_gui_open() && ev->window == security_gui_window()) {
             security_gui_key(ev);
             return;
@@ -574,6 +575,8 @@ void handle_button_press(XButtonEvent *ev)
     if (clipboard_button(ev))
         return;
     if (text_editor_button(ev))
+        return;
+    if (media_ui_button(ev))
         return;
     if (security_gui_button(ev))
         return;

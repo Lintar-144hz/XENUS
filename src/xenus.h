@@ -69,13 +69,13 @@ typedef struct {
     int accent;                        /* 0 blue, 1 silver, 2 graphite */
     int animations;                    /* 1 = subtle shell motion */
 
-    /* XENUS Graphics Engine (internal canvas + shell motion enhancements) */
+    /* XENUS Graphics Engine (gradient wallpaper canvas + shell motion) */
     int graphics_engine;                /* master switch */
-    int graphics_adaptive;              /* adaptive internal resolution */
-    int graphics_spatial;               /* spatial upscaling */
+    int graphics_adaptive;              /* reduced wallpaper canvas */
+    int graphics_spatial;               /* bilinear upscale (needs adaptive) */
     int graphics_temporal;              /* requested temporal upscaling */
-    int graphics_interpolation;         /* shell motion frame interpolation */
-    int graphics_pacing;                /* frame pacing */
+    int graphics_interpolation;         /* 120 Hz shell-motion tween sampling */
+    int graphics_pacing;                /* shell-motion frame pacing */
 
     /* colour strings (parsed after the display is open) */
     char s_background[32];
@@ -273,8 +273,11 @@ extern Config cfg;
 #define TASK_APP_FM       1   /* built-in file manager */
 #define TASK_APP_SECURITY 2   /* built-in security center */
 #define TASK_APP_SYSTEM   3
-#define TASK_APP_EDITOR   4   /* System Center */
+#define TASK_APP_EDITOR   4   /* Text Editor */
 #define TASK_APP_SETTINGS 5   /* standalone Settings window */
+#define TASK_APP_IMAGE    6   /* built-in Image Viewer */
+#define TASK_APP_VIDEO    7   /* built-in Video Player */
+#define TASK_APP_MUSIC    8   /* built-in Music Player */
 
 typedef struct {
     Window win;
@@ -626,6 +629,26 @@ int text_editor_button(XButtonEvent *ev);
 int text_editor_motion(XMotionEvent *ev);
 void text_editor_key(XKeyEvent *ev);
 void text_editor_cleanup(void);
+
+/* -------------------------------------------------------- media_viewer.c */
+int media_ui_open(const char *path, int fkind);
+int media_ui_expose(XExposeEvent *ev);
+int media_ui_configure(XConfigureEvent *ev);
+int media_ui_button(XButtonEvent *ev);
+int media_ui_motion(XMotionEvent *ev);
+void media_ui_key(XKeyEvent *ev);
+int media_ui_close_window(Window w);
+int media_ui_hide_window(Window w);
+void media_ui_show_type(int app_type);
+void media_ui_hide_type(int app_type);
+void media_ui_close_type(int app_type);
+int media_ui_visible_count(void);
+int media_ui_hide_for_desktop(void);
+void media_ui_restore_for_desktop(int mask);
+int media_ui_poll_fd(void);
+int media_ui_timeout_ms(void);
+void media_ui_tick(void);
+void media_ui_cleanup(void);
 
 /* -------------------------------------------------------- security_gui.c */
 

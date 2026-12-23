@@ -782,13 +782,13 @@ static void st_display(int x, int y, int w)
     char value[160];
     const char *modes[4] = { "Fill", "Fit", "Center", "Stretch" };
     const char *keys[4] = { "fill", "fit", "center", "stretch" };
-    const char *gfx_titles[6] = {
+    static const int gfx_rows[5] = { 0, 1, 3, 4, 5 };
+    const char *gfx_titles[5] = {
         "Graphics Engine",
-        "Adaptive Resolution",
-        "Spatial Upscaling",
-        "Temporal Upscaling (unsupported)",
-        "Frame Interpolation",
-        "Frame Pacing"
+        "Adaptive Wallpaper Resolution",
+        "Temporal Upscaling (unavailable)",
+        "Motion Tweening at 120 Hz",
+        "Motion Frame Pacing"
     };
     char mode[32] = "fill";
     int temporal_ok = graphics_engine_temporal_supported();
@@ -798,8 +798,9 @@ static void st_display(int x, int y, int w)
     int i;
 
     gfx_on[0] = master;
-    gfx_on[1] = master && cfg.graphics_adaptive;
-    gfx_on[2] = master && cfg.graphics_spatial;
+    /* Adaptive resolution and bilinear upscaling are one combined canvas
+       feature; half-enabled legacy configs stay off. */
+    gfx_on[1] = master && cfg.graphics_adaptive && cfg.graphics_spatial;
     gfx_on[3] = master && temporal_ok && cfg.graphics_temporal;
     gfx_on[4] = master && cfg.graphics_interpolation;
     gfx_on[5] = master && cfg.graphics_pacing;
@@ -847,16 +848,20 @@ static void st_display(int x, int y, int w)
     y += 90;
     st_card(x, y, w, 210);
     st_small(x + 20, y + 18, "GRAPHICS ENGINE", st_muted());
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 5; i++) {
+        int gi = gfx_rows[i];
+
         st_toggle_compact(x + 20, y + 32 + i * 28, w - 48,
-                          ST_ID_GRAPHICS_BASE + i, gfx_titles[i],
-                          gfx_on[i], gfx_enabled[i]);
+                          ST_ID_GRAPHICS_BASE + gi, gfx_titles[i],
+                          gfx_on[gi], gfx_enabled[gi]);
     }
+    st_small_clip(x + 20, x + w - 20, y + 176, st_muted(),
+                  "Wallpaper only: reduced gradient canvas with bilinear "
+                  "upscaling.");
     if (!temporal_ok)
-        st_small_clip(x + 20, x + w - 20, y + 204,
-                      st_muted(),
-                      "Temporal upscaling needs compositor frame history; "
-                      "Xlib session does not provide it.");
+        st_small_clip(x + 20, x + w - 20, y + 193, st_muted(),
+                      "Motion options affect shell tweens only; temporal "
+                      "upscaling needs compositor history.");
 }
 
 static void st_input(int x, int y, int w)
@@ -1724,8 +1729,16 @@ static void st_action(int id)
         }
         switch (idx) {
         case 0: en = !en; break;
-        case 1: ad = !ad; break;
-        case 2: sp = !sp; break;
+        case 1:
+        case 2: {
+            /* Legacy hidden spatial id remains an alias for the combined
+               adaptive-wallpaper switch.  Never persist a half state. */
+            int next = !(ad && sp);
+
+            ad = next;
+            sp = next;
+            break;
+        }
         case 4: in = !in; break;
         case 5: pa = !pa; break;
         default: break;

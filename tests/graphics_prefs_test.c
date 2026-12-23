@@ -59,6 +59,14 @@ int main(void)
           cfg.graphics_spatial == 1 && cfg.graphics_interpolation == 1 &&
           cfg.graphics_pacing == 1,
           "Config Manager applies persisted graphics keys");
+    CHECK(settings_prefs_set_graphics(1, 1, 0, 0, 1, 1) == 0,
+          "half wallpaper pair normalises on save");
+    config_defaults(&cfg);
+    snprintf(cfg.config_path, sizeof(cfg.config_path), "%s", path);
+    CHECK(config_load(&cfg, path) == 0, "config reload after half pair");
+    CHECK(cfg.graphics_adaptive == 0 && cfg.graphics_spatial == 0 &&
+          cfg.graphics_engine == 1,
+          "half wallpaper pair persisted off together");
     settings_prefs_shutdown();
 
     unlink(path);

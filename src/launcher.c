@@ -522,6 +522,10 @@ void desktop_menu_show(XButtonEvent *ev)
     ADD("File Manager", "@files");
     ADD("Web Browser", "@browser");
     ADD("-", "");
+    ADD("Image Viewer", "@image");
+    ADD("Video Player", "@video");
+    ADD("Music Player", "@music");
+    ADD("-", "");
     ADD("Run command...", "@run");
     ADD("Applications", "@apps");
     ADD("-", "");
@@ -825,6 +829,12 @@ static void menu_activate(int index)
             desktop_menu_show(NULL);
         else if (strcmp(e.cmd, "@browser") == 0)
             apps_run("browser", apps_browser());
+        else if (strcmp(e.cmd, "@image") == 0)
+            media_ui_open(NULL, F_KIND_IMAGE);
+        else if (strcmp(e.cmd, "@video") == 0)
+            media_ui_open(NULL, F_KIND_VIDEO);
+        else if (strcmp(e.cmd, "@music") == 0)
+            media_ui_open(NULL, F_KIND_AUDIO);
         else if (strcmp(e.cmd, "@security") == 0) {
             if (!security_gui_open())
                 menu_set_launch_origin(index);

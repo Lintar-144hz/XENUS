@@ -89,12 +89,13 @@ xenus
 - **Application menu** — pinned entries plus discovered `/usr/share/applications/*.desktop` entries, with live search, keyboard navigation, and direct launching through the Universal Application Runner.
 - **Run dialog** — `Alt+F2` accepts commands for the runner or detects URLs for the configured browser. Prefix `!` for an explicit shell.
 - **Desktop icons and wallpaper** — shortcuts from `~/Desktop`, context menu, drag/rearrange, persisted layout, gradient wallpapers, and image wallpapers in fill/fit/center/stretch modes when `feh` is available.
-- **Shell motion** — fixed-table tween scheduler using one monotonic clock, with shell window open/close motion, dock/menu transitions, and a graphics engine for adaptive wall-canvas resolution, bilinear spatial upscaling, and frame pacing. Temporal upscaling is intentionally reported as unsupported because this non-compositing Xlib session has no frame history.
+- **Shell motion** — fixed-table tween scheduler using one monotonic clock, with shell window open/close motion and dock/menu transitions. The optional Graphics Engine is limited to adaptive resolution and bilinear scaling for the generated gradient wallpaper canvas, plus deadline-based pacing of XENUS shell-motion updates; it does not synthesize frames or pace the X server, video, or external applications.
 
 ### Built-in applications and surfaces
 
 - **File manager** (`Alt+E`) — Finder-inspired native file manager with sidebar, path field, live search, list columns, hidden files, rename, new folder, delete, copy/move operations, and context actions. Copy/move/delete operations use bounded `fm_ops` helpers with path validation.
 - **Text editor** — UTF-8 editor with a 4 MiB limit, cursor movement, status line, `Ctrl+S` save, and guarded close.
+- **Image Viewer, Video Player, Music Player** — native Xlib components backed by the Rust `xenus-media` engine and the installed FFmpeg CLI (no external viewer/player is spawned). Image Viewer displays PNG/JPG/WebP/GIF (first frame) with BGRA `XPutImage`; Video Player renders MP4/MKV/WebM frames over the existing single poll loop with pause/seek/replay; Music Player plays MP3/FLAC/WAV/OGG through the PulseAudio bridge. The standalone C API is in `include/xenus/media.h`; see [docs/MEDIA.md](docs/MEDIA.md).
 - **Settings** (`Alt+I`) — eleven categories: Personalization, Display, Desktop, Input, Sound, Applications, System, Power & Network, Security, Android Integration, and About. Android Integration shows the live Termux:API bridge, non-blocking battery/audio/vibrate probes, and persistent consent policy for sensitive Android services; unsupported helpers or permissions are reported as unavailable.
 - **Control Center** (`Alt+C`) — quick controls for appearance, sound, brightness, network/power capabilities, workspaces, session actions, and shortcuts to Settings/System Center. Unavailable hardware is shown as *not exposed* and is never simulated.
 - **System Center** (`Alt+X`) — UCore-backed overview, processes, applications, services, device information, and activity log.
@@ -112,6 +113,7 @@ xenus
 - **Typed configuration** — legacy `key=value` configuration remains supported. The Config Manager adds schema validation, layered defaults/system/user resolution, merge-preserving saves, and namespaced channels (`xenus.session`, `xenus.panel`, `xenus.keyboard`, `xenus.display`, `xenus.security`, `xenus.notifications`, `xenus.wallpaper`).
 - **Fail-closed launch security** — exec and plugin gates, persistent app trust registry, default-deny capability policy, verified sandbox tiers, `RLIMIT_DATA` ceiling, plugin ABI/trust checks, and audit ring. Mechanism probes detect seccomp, `no_new_privs`, rlimits, mount namespaces, AppArmor, filesystem permissions, UID/GID, Android and PRoot; unsupported controls are never reported active.
 - **Android API (Termux:API bridge)** — one centralized asynchronous service layer (`include/xenus/android_api.h`) for battery, audio volume/player, microphone, notification, vibration, Wi-Fi/network, location, camera, sensors, clipboard, toast, torch, TTS, brightness and telephony info. Helpers are direct-exec’d from PRoot with `PREFIX`/`PATH`; timeouts, JSON/error responses, helper availability and Android permissions are checked, and sensitive services require default-ask user consent persisted in `~/.config/xenus/android-api/permissions.conf`. See [docs/ANDROID_API.md](docs/ANDROID_API.md).
+- **PulseAudio bridge (Android PRoot)** — `include/xenus/audio_bridge.h` replaces the broken proot-distro `PULSE_SERVER=127.0.0.1` with a cookie-authenticated loopback endpoint (`tcp:127.0.0.1:4713`), installs a managed PulseAudio drop-in and login profile override, starts the Termux PulseAudio daemon with OpenSL ES output when needed, and exports `PULSE_SERVER`/`PULSE_COOKIE` to XENUS, Firefox, and all launched applications. No shell, no anonymous/IP-ACL bypass, and no impact on Termux:X11. See [docs/AUDIO_BRIDGE.md](docs/AUDIO_BRIDGE.md).
 - **HAL (standalone)** — C11 hardware abstraction library for GPU, Bluetooth, and audio with Linux/Android backends. It builds and tests independently but is **not linked into the desktop yet**.
 - **XENUS BIOS / X-FIRM** — standalone `xenus-bios` setup UI and `xfirm` launcher for display startup and recovery, independent of the desktop and UCore.
 - **Native installer** — atomic installs, modes, checksummed manifest, reinstall/repair, and safe uninstall that preserves user data and locally modified files.
@@ -166,7 +168,9 @@ xenus/
 │   └── xenus-config.sample    annotated configuration template
 ├── docs/
 │   ├── ANDROID_API.md         Termux:API bridge, services and permissions
+│   ├── AUDIO_BRIDGE.md        PulseAudio bridge for Android/Termux PRoot
 │   ├── BIOS.md                XENUS BIOS / X-FIRM and recovery
+│   ├── MEDIA.md               Native Image Viewer, Video Player, Music Player
 │   ├── CACHE.md               Rust bounded cache engine and C reference
 │   ├── INSTALL.md             native installation and safe uninstall
 │   ├── RUNNER.md              Universal Application Runner
@@ -182,13 +186,14 @@ xenus/
 │   ├── clipboard.h  fm_ops.h  session.h  tray.h  wallpaper.h
 │   ├── notification_service.h  panel_modules.h  status.h
 │   ├── net.h  runner.h  ucore.h  safe.h  bios.h
-│   ├── android_api.h  security.h  security_resource.h
+│   ├── android_api.h  audio_bridge.h  media.h  security.h  security_resource.h
 │   └── ...
 ├── plugins/example/           example App API plugin
 ├── packaging/
 │   ├── xenus.desktop          X session desktop entry
 │   └── xenus-session          POSIX session launcher
 ├── rust/
+│   ├── media/                 native multimedia engine (Image/Video/Music)
 │   ├── ucore/                 Rust UCore static library, no external crates
 │   │   └── src/               api_event, apps, cache, config_manager, dns,
 │   │                          events, ffi, hardware, lifecycle, log, modules,
@@ -208,6 +213,7 @@ xenus/
 │   ├── desktop.c  wallpaper.c desktop shortcuts and wallpaper manager
 │   ├── fm.c  fm_ops.c         file manager and safe filesystem operations
 │   ├── text_editor.c          native text editor
+│   ├── media_viewer.c         Image Viewer, Video Player, Music Player
 │   ├── settings.c             Settings window and pages
 │   ├── settings_prefs.c       Settings ↔ Config Manager bridge
 │   ├── config.c               key=value config parser
@@ -225,8 +231,10 @@ xenus/
 │   ├── auth_screen.c          password / lock screen
 │   ├── overview.c  motion.c   window overview and fixed-table motion engine
 │   ├── winfx.c                shell-surface open/close motion
-│   ├── graphics/graphics_engine.c  adaptive canvas, scaling, frame pacing
+│   ├── graphics/graphics_engine.c  gradient-canvas ABI and shell-motion timing
+│   │                              (pixel kernel in rust/ucore/src/wallpaper.rs)
 │   ├── apps.c  msgbox.c       application discovery/launch and modal notices
+│   ├── audio_bridge.c         PulseAudio bridge for Android/Termux PRoot
 │   ├── cache.c                C reference cache implementation (test oracle)
 │   ├── api/                   App API static library sources
 │   ├── plugin/                plugin loader and manager
@@ -291,7 +299,8 @@ Security is fail-closed: if a check cannot complete, the launch is refused and t
 - `libc`
 - Optional: `libdbus-1.so.3` for the freedesktop notification service when built with D-Bus support
 - Optional: `feh` for image wallpapers
-- Optional external applications used by menu entries and defaults: a terminal emulator (for example `xterm`), a browser, and media tools such as `mpv`
+- `ffmpeg` and `ffprobe` for the native Image Viewer, Video Player, and Music Player codec/demux backend (directly executed; no shell or external player application)
+- Optional external applications used by menu entries and defaults: a terminal emulator (for example `xterm`) and a browser
 
 ### Build
 
@@ -525,6 +534,8 @@ Headless suites are built by `make` and can be run directly:
 ./tests/graphics_engine_test
 ./tests/graphics_prefs_test
 ./tests/android_api_test
+./tests/audio_bridge_test
+./tests/media_api_test
 ./tests/api_test build/plugins/libxenus-example.so \
     build/plugins/test-badver.so build/plugins/test-failinit.so
 ./tests/security_test build/plugins/libxenus-example.so
@@ -595,9 +606,9 @@ Plugins are native in-process `.so` files and pass through the security gate bef
 
 XENUS reports capabilities from `/proc`, `/sys`, the Android bridge, or tools such as `pactl` when present. Unavailable hardware is shown as *not exposed* or disabled rather than simulated. In a PRoot container without sysfs access, many controls will legitimately be unavailable.
 
-### Temporal upscaling is greyed out
+### Graphics Engine settings have limited scope
 
-Temporal upscaling requires a compositor frame history that a plain Xlib, non-compositor session does not provide. XENUS reports the capability as unsupported and leaves the control inert. Adaptive resolution, bilinear spatial upscaling, frame interpolation, and frame pacing remain available for the shell's own composited canvas and motion.
+The Graphics Engine only affects the generated gradient wallpaper canvas and XENUS shell-motion timing. **Adaptive Wallpaper Resolution** is one combined switch for a reduced internal gradient canvas presented with bilinear spatial upscaling; it falls back to the direct renderer when no resolution reduction applies and never scales application, media, or compositor contents. Temporal upscaling is not supported by this non-compositing Xlib session and is shown disabled. **Motion Tweening at 120 Hz** only changes the shell-motion update interval from 16 ms to 8 ms; it does not create interpolated video or compositor frames. **Motion Frame Pacing** only schedules XENUS shell-motion presentation deadlines; it does not pace external applications, video, or the X server.
 
 ### Desktop session does not start from a display manager
 
@@ -627,6 +638,8 @@ If you can't figure it out, just ask an AI for help.
 | [`docs/INSTALL.md`](docs/INSTALL.md) | Native installer, installed layout, reinstall, safe uninstall, ARM64 PRoot notes |
 | [`docs/RUNNER.md`](docs/RUNNER.md) | Universal Application Runner, direct execution, CLI and Alt+F2 behavior |
 | [`docs/XENUS_APP_API.md`](docs/XENUS_APP_API.md) | App API, events, notifications, windows, plugin ABI and manager |
+| [`docs/AUDIO_BRIDGE.md`](docs/AUDIO_BRIDGE.md) | PulseAudio bridge for Android/Termux PRoot sessions |
+| [`docs/MEDIA.md`](docs/MEDIA.md) | Native Image Viewer, Video Player, Music Player and media C API |
 | [`docs/UCORE.md`](docs/UCORE.md) | UCore lifecycle, snapshots, hardware honesty, events and consumers |
 | [`docs/CACHE.md`](docs/CACHE.md) | Bounded cache engine, Rust implementation, C reference oracle and benchmark |
 | [`docs/BIOS.md`](docs/BIOS.md) | XENUS BIOS / X-FIRM pages, configuration store, recovery and boundaries |

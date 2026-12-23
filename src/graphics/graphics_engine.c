@@ -3,7 +3,8 @@
  *
  * No Xlib calls, no threads and no hidden allocations in the frame path.
  * The two small buffers used by the wallpaper renderer are owned by main.c;
- * this module only transforms pixels and keeps O(1) scheduler state.
+ * pixel conversion is delegated to UCore's Rust wallpaper kernel while this
+ * module keeps the C ABI and O(1) scheduler state.
  */
 #include "graphics_engine.h"
 
@@ -46,6 +47,14 @@ void graphics_engine_configure(const GraphicsEngineConfig *config)
     next.temporal_upscaling = next.temporal_upscaling ? 1 : 0;
     next.frame_interpolation = next.frame_interpolation ? 1 : 0;
     next.frame_pacing = next.frame_pacing ? 1 : 0;
+    /*
+     * Reduced wallpaper rendering only exists as a pair: an adaptive
+     * internal canvas plus the spatial upscaler that presents it at the
+     * output size.  Discard half-enabled legacy configurations instead of
+     * letting one control become an inert no-op.
+     */
+    if (!next.adaptive_resolution || !next.spatial_upscaling)
+        next.adaptive_resolution = next.spatial_upscaling = 0;
 
     pacing_was = ge_cfg.enabled && ge_cfg.frame_pacing;
     ge_cfg = next;
@@ -114,7 +123,7 @@ void graphics_engine_render_size(int out_w, int out_h, int moving,
     rw = out_w;
     rh = out_h;
 
-    if (ge_cfg.enabled && ge_cfg.adaptive_resolution) {
+    if (ge_cfg.enabled && ge_cfg.adaptive_resolution && ge_cfg.spatial_upscaling) {
         pixels = (long)out_w * (long)out_h;
         if (pixels > 1920L * 1080L) {
             rw = (out_w + 1) / 2;
@@ -141,82 +150,15 @@ void graphics_engine_render_size(int out_w, int out_h, int moving,
     *render_h = rh;
 }
 
-static uint32_t pack_rgb(unsigned int r, unsigned int g, unsigned int b)
-{
-    if (r > 255)
-        r = 255;
-    if (g > 255)
-        g = 255;
-    if (b > 255)
-        b = 255;
-    return (r << 16) | (g << 8) | b;
-}
-
-static void unpack_rgb(uint32_t px, int *r, int *g, int *b)
-{
-    *r = (int)((px >> 16) & 0xffu);
-    *g = (int)((px >> 8) & 0xffu);
-    *b = (int)(px & 0xffu);
-}
+/* Pixel conversion lives in Rust UCore (wallpaper.rs); this wrapper keeps the
+ * existing C ABI for the graphics engine. */
+extern int xenus_wallpaper_upscale_rgba(const uint8_t *src, int src_w, int src_h,
+                                        uint8_t *dst, int dst_w, int dst_h);
 
 int graphics_engine_upscale_rgba(const uint8_t *src, int src_w, int src_h,
                                  uint8_t *dst, int dst_w, int dst_h)
 {
-    int x, y;
-
-    if (!src || !dst || src_w <= 0 || src_h <= 0 ||
-        dst_w <= 0 || dst_h <= 0)
-        return -1;
-    if (dst_w == src_w && dst_h == src_h) {
-        memcpy(dst, src, (size_t)src_w * (size_t)src_h * 4u);
-        return 0;
-    }
-    /* Bilinear interpolation with 16-bit fractional weights. */
-    for (y = 0; y < dst_h; y++) {
-        uint64_t yden = dst_h > 1 ? (uint64_t)(dst_h - 1) : 1u;
-        uint64_t sy_num = (uint64_t)y * (uint64_t)(src_h - 1);
-        int sy0 = (int)(sy_num / yden);
-        int sy1 = sy0 + 1 < src_h ? sy0 + 1 : sy0;
-        uint32_t fy = (uint32_t)(((sy_num % yden) << 16) / yden);
-
-        for (x = 0; x < dst_w; x++) {
-            uint64_t xden = dst_w > 1 ? (uint64_t)(dst_w - 1) : 1u;
-            uint64_t sx_num = (uint64_t)x * (uint64_t)(src_w - 1);
-            int sx0 = (int)(sx_num / xden);
-            int sx1 = sx0 + 1 < src_w ? sx0 + 1 : sx0;
-            uint32_t fx = (uint32_t)(((sx_num % xden) << 16) / xden);
-            const uint32_t *row0 =
-                (const uint32_t *)(const void *)(src +
-                    (size_t)sy0 * (size_t)src_w * 4u);
-            const uint32_t *row1 =
-                (const uint32_t *)(const void *)(src +
-                    (size_t)sy1 * (size_t)src_w * 4u);
-            uint32_t *out =
-                (uint32_t *)(void *)(dst + (size_t)y * (size_t)dst_w * 4u);
-            int r00, g00, b00, r10, g10, b10;
-            int r01, g01, b01, r11, g11, b11;
-            int r0, g0, b0, r1, g1, b1;
-            int r, g, b;
-
-            unpack_rgb(row0[sx0], &r00, &g00, &b00);
-            unpack_rgb(row0[sx1], &r10, &g10, &b10);
-            unpack_rgb(row1[sx0], &r01, &g01, &b01);
-            unpack_rgb(row1[sx1], &r11, &g11, &b11);
-
-            r0 = r00 + (int)((int64_t)(r10 - r00) * (int64_t)fx >> 16);
-            g0 = g00 + (int)((int64_t)(g10 - g00) * (int64_t)fx >> 16);
-            b0 = b00 + (int)((int64_t)(b10 - b00) * (int64_t)fx >> 16);
-            r1 = r01 + (int)((int64_t)(r11 - r01) * (int64_t)fx >> 16);
-            g1 = g01 + (int)((int64_t)(g11 - g01) * (int64_t)fx >> 16);
-            b1 = b01 + (int)((int64_t)(b11 - b01) * (int64_t)fx >> 16);
-
-            r = r0 + (int)((int64_t)(r1 - r0) * (int64_t)fy >> 16);
-            g = g0 + (int)((int64_t)(g1 - g0) * (int64_t)fy >> 16);
-            b = b0 + (int)((int64_t)(b1 - b0) * (int64_t)fy >> 16);
-            out[x] = pack_rgb((unsigned)r, (unsigned)g, (unsigned)b);
-        }
-    }
-    return 0;
+    return xenus_wallpaper_upscale_rgba(src, src_w, src_h, dst, dst_w, dst_h);
 }
 
 int graphics_engine_frame_interval_ms(void)

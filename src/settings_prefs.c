@@ -366,13 +366,15 @@ int settings_prefs_set_focus_follows_mouse(int on)
 int settings_prefs_set_graphics(int enabled, int adaptive, int spatial,
                                 int temporal, int interpolation, int pacing)
 {
+    int pair = adaptive && spatial;
+
     if (reload_for_write() != 0)
         return -1;
     if (xenus_cfg_set_bool(&prefs, "graphics_engine", enabled ? 1 : 0) !=
             XENUS_OK ||
-        xenus_cfg_set_bool(&prefs, "graphics_adaptive", adaptive ? 1 : 0) !=
+        xenus_cfg_set_bool(&prefs, "graphics_adaptive", pair ? 1 : 0) !=
             XENUS_OK ||
-        xenus_cfg_set_bool(&prefs, "graphics_spatial", spatial ? 1 : 0) !=
+        xenus_cfg_set_bool(&prefs, "graphics_spatial", pair ? 1 : 0) !=
             XENUS_OK ||
         xenus_cfg_set_bool(&prefs, "graphics_temporal", temporal ? 1 : 0) !=
             XENUS_OK ||

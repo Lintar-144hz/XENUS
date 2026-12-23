@@ -165,17 +165,14 @@ void apps_open_file(const char *path)
 
     if (kind == F_KIND_IMAGE || kind == F_KIND_VIDEO ||
         kind == F_KIND_AUDIO) {
-        const char *p = (kind == F_KIND_IMAGE) ? apps_imageviewer()
-                                               : apps_mediaplayer();
-        if (p && *p) {
-            snprintf(cmd, sizeof(cmd), "%s %s", p, quoted);
-            spawn(cmd);
+        /* Native XENUS Image Viewer / Video Player / Music Player. No
+         * external viewer or player is spawned. */
+        if (media_ui_open(path, kind))
             return;
-        }
-        msgbox_show("No player found",
-                    kind == F_KIND_IMAGE
-                        ? "Install an image viewer:\napt install feh"
-                        : "Install a media player:\napt install mpv");
+        msgbox_show("Cannot open media",
+                    "The file is not supported by the native XENUS media "
+                    "components (PNG/JPG/WebP/GIF, MP4/MKV/WebM, "
+                    "MP3/FLAC/WAV/OGG).");
         return;
     }
     if (text_editor_open(path))

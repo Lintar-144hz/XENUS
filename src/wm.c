@@ -766,7 +766,7 @@ void show_desktop_toggle(void)
     Client *c;
     int visible = 0;
     /* internal windows hidden by show-desktop, restored on the way back */
-    static int hid_fm, hid_sg, hid_sc;
+    static int hid_fm, hid_sg, hid_sc, hid_media;
 
     for (c = sc.clients; c; c = c->next)
         if (!c->minimized && c->workspace == sc.workspace)
@@ -775,7 +775,8 @@ void show_desktop_toggle(void)
         control_center_hide();
     if (notification_center_open())
         notification_center_hide();
-    if (fm_open() || security_gui_open() || system_center_open())
+    if (fm_open() || security_gui_open() || system_center_open() ||
+        media_ui_visible_count() > 0)
         visible++;
 
     if (visible) {
@@ -792,6 +793,7 @@ void show_desktop_toggle(void)
         hid_sc = system_center_open();
         if (hid_sc)
             system_center_hide();
+        hid_media = media_ui_hide_for_desktop();
         sc.show_desktop = 1;
     } else {
         for (c = sc.clients; c; c = c->next)
@@ -808,6 +810,12 @@ void show_desktop_toggle(void)
         if (hid_sc) {
             hid_sc = 0;
             system_center_show();
+        }
+        if (hid_media) {
+            int restore = hid_media;
+
+            hid_media = 0;
+            media_ui_restore_for_desktop(restore);
         }
         sc.show_desktop = 0;
         if (sc.clients)
@@ -954,6 +962,9 @@ void active_close(void)
         text_editor_close();
         return;
     }
+    if ((fw && media_ui_close_window(fw)) ||
+        (sc.focus_win && media_ui_close_window(sc.focus_win)))
+        return;
     if (security_gui_open() &&
         (fw == security_gui_window() ||
          sc.focus_win == security_gui_window())) {
@@ -995,6 +1006,9 @@ void active_minimize(void)
         text_editor_hide();
         return;
     }
+    if ((fw && media_ui_hide_window(fw)) ||
+        (sc.focus_win && media_ui_hide_window(sc.focus_win)))
+        return;
     if (security_gui_open() &&
         (fw == security_gui_window() ||
          sc.focus_win == security_gui_window())) {
@@ -1449,6 +1463,8 @@ void handle_expose(XExposeEvent *ev)
     if (notification_center_expose(ev))
         return;
     if (text_editor_expose(ev))
+        return;
+    if (media_ui_expose(ev))
         return;
     if (security_gui_expose(ev))
         return;

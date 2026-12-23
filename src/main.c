@@ -24,6 +24,7 @@
 #include <xenus/security.h>
 #include <xenus/security_resource.h>
 #include <xenus/android_api.h>
+#include <xenus/audio_bridge.h>
 #include <xenus/ucore.h>
 #include <xenus/runner.h>
 
@@ -267,8 +268,9 @@ static int wp_isqrt(unsigned long v)
  * lives in graphics_engine.c; this function only builds the desktop
  * gradient, hands it to the engine for spatial conversion, and presents the
  * final full-size buffer through normal Xlib XPutImage.  Returns 0 when the
- * X server visual is not a packed LSB 24/32-bit TrueColor surface so the
- * caller can fall back to the original Xlib line renderer.
+ * X server visual is not a packed LSB 24/32-bit TrueColor surface, or when
+ * adaptive scaling would not reduce the canvas, so the caller keeps the
+ * cheaper direct line renderer.
  */
 static int render_wallpaper_canvas(Pixmap pm, GC wgc, int r1, int g1, int b1,
                                    int r2, int g2, int b2)
@@ -280,8 +282,9 @@ static int render_wallpaper_canvas(Pixmap pm, GC wgc, int r1, int g1, int b1,
         { 0x3d6f9eUL, 82, 18, 64, 58, 18 },
         { 0x6b4f9aUL, 24, 82, 58, 52, 14 }
     };
-    uint8_t *src, *dst;
+    uint8_t *buf, *src, *dst;
     XImage *img;
+    size_t src_bytes, dst_bytes;
     int rw = 1, rh = 1;
     int x, y;
     unsigned int gi;
@@ -296,16 +299,21 @@ static int render_wallpaper_canvas(Pixmap pm, GC wgc, int r1, int g1, int b1,
     graphics_engine_render_size(sc.sw, sc.sh, 0, &rw, &rh);
     if (rw < 1 || rh < 1 || rw > sc.sw || rh > sc.sh)
         return 0;
+    if (rw == sc.sw && rh == sc.sh)
+        return 0;   /* no size win: keep the direct Xlib renderer */
     if ((size_t)rw * (size_t)rh > SIZE_MAX / 4u ||
         (size_t)sc.sw * (size_t)sc.sh > SIZE_MAX / 4u)
         return 0;
-    src = malloc((size_t)rw * (size_t)rh * 4u);
-    dst = malloc((size_t)sc.sw * (size_t)sc.sh * 4u);
-    if (!src || !dst) {
-        free(src);
-        free(dst);
+    src_bytes = (size_t)rw * (size_t)rh * 4u;
+    dst_bytes = (size_t)sc.sw * (size_t)sc.sh * 4u;
+    if (src_bytes > SIZE_MAX - dst_bytes)
         return 0;
-    }
+    /* One allocation owns both buffers; XDestroyImage() releases the base. */
+    buf = malloc(dst_bytes + src_bytes);
+    if (!buf)
+        return 0;
+    dst = buf;
+    src = buf + dst_bytes;
 
     for (y = 0; y < rh; y++) {
         int sy = rh > 1 ? y * (sc.sh - 1) / (rh - 1) : 0;
@@ -366,30 +374,29 @@ static int render_wallpaper_canvas(Pixmap pm, GC wgc, int r1, int g1, int b1,
                     double fade = 1.0 - (double)(dy * dy) /
                                   ((double)grh * grh) - tx * tx;
                     int pct, px;
+                    uint32_t mixed;
 
                     if (fade <= 0.0 || x1 <= x0)
                         continue;
                     pct = (int)(glows[gi].strength * fade + 0.5);
                     if (pct <= 0)
                         continue;
+                    mixed = (uint32_t)ui_mix(base, glows[gi].color, pct);
                     for (px = x0; px < x1; px++)
-                        row[px] =
-                            (uint32_t)ui_mix(base, glows[gi].color, pct);
+                        row[px] = mixed;
                 }
             }
         }
     }
 
     if (graphics_engine_upscale_rgba(src, rw, rh, dst, sc.sw, sc.sh) != 0) {
-        free(src);
-        free(dst);
+        free(buf);
         return 0;
     }
-    free(src);
     img = XCreateImage(sc.dpy, sc.visual, (unsigned)sc.depth, ZPixmap, 0,
                        (char *)dst, (unsigned)sc.sw, (unsigned)sc.sh, 32, 0);
     if (!img) {
-        free(dst);
+        free(buf);
         return 0;
     }
     XPutImage(sc.dpy, pm, wgc, img, 0, 0, 0, 0, (unsigned)sc.sw,
@@ -424,8 +431,7 @@ static void setup_wallpaper(void)
     {
         int rendered = 0;
 
-        if (cfg.graphics_engine &&
-            (cfg.graphics_adaptive || cfg.graphics_spatial))
+        if (graphics_engine_feature_active(GE_FEATURE_ADAPTIVE_RESOLUTION))
             rendered = render_wallpaper_canvas(wallpaper_pm, wgc,
                                                r1, g1, b1, r2, g2, b2);
         if (!rendered) {
@@ -582,6 +588,9 @@ static void dispatch(XEvent *ev)
     case ConfigureRequest:
         handle_configure_request(&ev->xconfigurerequest);
         break;
+    case ConfigureNotify:
+        media_ui_configure(&ev->xconfigure);
+        break;
     case DestroyNotify:
         handle_destroy_notify(&ev->xdestroywindow);
         break;
@@ -622,6 +631,8 @@ static void dispatch(XEvent *ev)
             break;
         if (clipboard_motion(&ev->xmotion))
             break;
+        if (media_ui_motion(&ev->xmotion))
+            break;
         if (security_gui_motion(&ev->xmotion))
             break;
         if (fm_motion(&ev->xmotion))
@@ -640,6 +651,8 @@ static void dispatch(XEvent *ev)
         if (session_dialog_expose(&ev->xexpose))
             break;
         if (clipboard_expose(&ev->xexpose))
+            break;
+        if (media_ui_expose(&ev->xexpose))
             break;
         if (ev->xexpose.window == sc.root)
             desktop_expose(&ev->xexpose);
@@ -678,8 +691,9 @@ static void event_loop(void)
         control_center_tick();
         notification_center_tick();
         auth_screen_tick();
+        media_ui_tick();
 
-        struct pollfd pfds[2 + XENUS_ANDROID_MAX_POLLFDS];
+        struct pollfd pfds[3 + XENUS_ANDROID_MAX_POLLFDS];
         int np = 1;
         int dbus_idx = -1;
         int dfd;
@@ -732,6 +746,16 @@ static void event_loop(void)
         }
         np += xenus_android_pollfds(&pfds[np],
                                     (int)(sizeof(pfds) / sizeof(pfds[0])) - np);
+        {
+            int mfd = media_ui_poll_fd();
+
+            if (mfd >= 0 && np < (int)(sizeof(pfds) / sizeof(pfds[0]))) {
+                pfds[np].fd = mfd;
+                pfds[np].events = POLLIN;
+                pfds[np].revents = 0;
+                np++;
+            }
+        }
 
         /* If the X queue is still busy, poll without blocking. */
         timeout = (processed == X_EVENT_BATCH) ? 0 : panel_timeout_ms();
@@ -752,6 +776,12 @@ static void event_loop(void)
 
             if (at >= 0 && (timeout < 0 || at < timeout))
                 timeout = at;
+        }
+        {
+            int mt = media_ui_timeout_ms();
+
+            if (mt >= 0 && (timeout < 0 || mt < timeout))
+                timeout = mt;
         }
         if (notification_service_ready() &&
             (timeout < 0 || timeout > 1000))
@@ -778,6 +808,7 @@ static void event_loop(void)
             notification_service_tick();
 
         xenus_android_tick();
+        media_ui_tick();
         motion_tick();
         panel_tick();
         dock_tick();
@@ -804,8 +835,10 @@ static void cleanup(void)
     control_center_cleanup();
     notification_center_cleanup();
     security_gui_cleanup();
+    media_ui_cleanup();
     text_editor_cleanup();
     xenus_core_shutdown();
+    xenus_audio_bridge_shutdown();
     xenus_android_shutdown();
     xenus_security_shutdown();
     xenus_plugins_shutdown();
@@ -1076,6 +1109,19 @@ int main(int argc, char **argv)
     if (bios_diagnostic)
         log_msg("BIOS: diagnostic boot; config=%s safe=%d delay=%d",
                 cfg.config_path, bios_safe, bios_delay);
+
+    /* Android/Termux PRoot audio: install/start the loopback PulseAudio
+     * bridge before any application or autostart entry is spawned. */
+    {
+        int audio_rc = xenus_audio_bridge_init();
+
+        if (audio_rc > 0)
+            log_msg("audio: PulseAudio bridge %s",
+                    xenus_audio_bridge_status());
+        else if (audio_rc < 0)
+            log_msg("audio: PulseAudio bridge unavailable: %s",
+                    xenus_audio_bridge_status());
+    }
 
     /* sandbox resource limits: one ceiling per sandboxed process.
        RAM comes from sandbox_memory_mb (default 3072 MiB = 3 GiB); XENUS
