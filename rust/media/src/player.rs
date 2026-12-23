@@ -29,7 +29,7 @@ const SIGCONT: c_int = 18;
 /* If a video with audio produces no frame and no error (for example a
  * PulseAudio daemon that accepts TCP but never completes the handshake),
  * retry the same timestamps video-only instead of leaving a black window. */
-const AUDIO_START_TIMEOUT: Duration = Duration::from_millis(2000);
+const AUDIO_START_TIMEOUT: Duration = Duration::from_millis(4000);
 
 extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -403,7 +403,9 @@ fn audio_startup_failed(p: &Player, now: Instant) -> bool {
     if p.kind != MEDIA_KIND_VIDEO || !p.has_audio || p.audio_muted {
         return false;
     }
-    !p.stderr_buf.is_empty()
+    /* A non-empty stderr is only fatal once the backend has actually exited:
+     * a transient warning/log line must not mute working audio. */
+    (p.stderr_eof && !p.stderr_buf.is_empty())
         || (!p.spawn_frame_seen && now.duration_since(p.spawned_at) >= AUDIO_START_TIMEOUT)
 }
 

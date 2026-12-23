@@ -16,10 +16,12 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -402,8 +404,9 @@ static int read_regular_file(const char *path, char *buf, size_t cap,
 /*
  * PulseAudio's Termux default.pa always loads module-sles-sink after
  * default.pa.d. On Android 14 that sink delivers silence alongside AAudio.
- * Keep the Termux file untouched and generate a managed copy with only the
- * OpenSL line disabled; the daemon is started with `-n -F <copy>`.
+ * Keep the Termux file untouched and generate a managed copy with the
+ * OpenSL line disabled and suspend-on-idle removed (suspending the AAudio
+ * sink can wedge the daemon on wake); the daemon starts with `-n -F <copy>`.
  */
 static int prepare_daemon_config(const char *prefix, const char *home,
                                  char *out_path, size_t out_size, int *changed)
@@ -416,6 +419,7 @@ static int prepare_daemon_config(const char *prefix, const char *home,
     int rc;
     static const char *const sles = "load-module module-sles-sink";
     static const char *const aaudio = "load-module module-aaudio-sink";
+    static const char *const suspend = "load-module module-suspend-on-idle";
 
     if (changed)
         *changed = 0;
@@ -439,8 +443,8 @@ static int prepare_daemon_config(const char *prefix, const char *home,
         return -1;
     {
         int hdr = snprintf(out, sizeof(out),
-            "# Managed by XENUS: generated from %s; OpenSL ES is disabled so\n"
-            "# Android uses the AAudio sink loaded by the managed drop-in.\n",
+            "# Managed by XENUS: generated from %s; OpenSL ES and idle\n"
+            "# suspend are disabled so Android keeps the AAudio sink usable.\n",
             base);
 
         if (hdr < 0 || (size_t)hdr >= sizeof(out))
@@ -468,6 +472,11 @@ static int prepare_daemon_config(const char *prefix, const char *home,
         else if (tlen == strlen(aaudio) && memcmp(p, aaudio, tlen) == 0)
             replacement =
                 "#load-module module-aaudio-sink # managed by XENUS drop-in\n";
+        else if (tlen >= strlen(suspend) &&
+                 memcmp(p, suspend, strlen(suspend)) == 0)
+            replacement =
+                "#load-module module-suspend-on-idle # disabled by XENUS "
+                "(AAudio suspend hangs)\n";
         if (replacement) {
             size_t rlen = strlen(replacement);
 
@@ -550,6 +559,80 @@ static int tcp_listening(void)
         err = errno;
     close(fd);
     return err == 0;
+}
+
+static int proc_is_managed_pulseaudio(pid_t pid)
+{
+    char path[64];
+    char buf[1024];
+    ssize_t n;
+    size_t i;
+    int fd;
+
+    if (snprintf(path, sizeof(path), "/proc/%ld/cmdline", (long)pid) >=
+        (int)sizeof(path))
+        return 0;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    {
+        /* Require argv[0] itself to be pulseaudio, never a shell/editor/grep
+         * whose arguments merely mention it or the managed config path. */
+        size_t a0len = strnlen(buf, (size_t)n);
+        const char *base = buf;
+
+        for (i = 0; i < a0len; i++) {
+            if (buf[i] == '/')
+                base = buf + i + 1;
+        }
+        if (a0len - (size_t)(base - buf) != strlen("pulseaudio") ||
+            memcmp(base, "pulseaudio", strlen("pulseaudio")) != 0)
+            return 0;
+    }
+    for (i = 0; i < (size_t)n; i++) {
+        if (buf[i] == '\0')
+            buf[i] = ' ';
+    }
+    return strstr(buf, AUDIO_DAEMON_CONFIG_NAME) != NULL ||
+           (strstr(buf, "--start") != NULL &&
+            strstr(buf, "--exit-idle-time=-1") != NULL);
+}
+
+/* A daemon wedged in its native/AAudio threads can ignore SIGTERM. Once the
+ * endpoint is proven unreachable, force-stop only XENUS-managed daemons so a
+ * fresh instance can bind port 4713. */
+static void force_kill_stale_pulseaudio(void)
+{
+    DIR *dir = opendir("/proc");
+    struct dirent *ent;
+    pid_t self = getpid();
+    int killed = 0;
+
+    if (!dir)
+        return;
+    while ((ent = readdir(dir)) != NULL) {
+        char *end = NULL;
+        long v;
+
+        if (!isdigit((unsigned char)ent->d_name[0]))
+            continue;
+        errno = 0;
+        v = strtol(ent->d_name, &end, 10);
+        if (errno != 0 || !end || *end != '\0' || v <= 1 || v == self)
+            continue;
+        if (proc_is_managed_pulseaudio((pid_t)v) &&
+            kill((pid_t)v, SIGKILL) == 0)
+            killed++;
+    }
+    closedir(dir);
+    if (killed > 0)
+        log_msg("audio: force-stopped %d stale PulseAudio process(es)",
+                killed);
 }
 
 static int spawn_pulseaudio_cmd(const char *helper, const char *home,
@@ -699,6 +782,41 @@ int xenus_audio_bridge_init(void)
             log_msg("audio: %s", g_status);
             return -1;
         }
+        if (spawn_pulseaudio_cmd(helper, home, tmpdir, 0,
+                                 daemon_config_ok ? daemon_config : NULL) < 0) {
+            snprintf(g_status, sizeof(g_status),
+                     "could not start Termux PulseAudio");
+            log_msg("audio: %s: %s", g_status, strerror(errno));
+            return -1;
+        }
+        {
+            int64_t deadline = monotonic_ms() + timeout_ms;
+
+            while (!tcp_listening() && monotonic_ms() < deadline)
+                wait_ms(50);
+        }
+        listening = tcp_listening();
+    }
+
+    if (!listening) {
+        /* A stale/hung daemon can keep the port/PID without accepting
+         * clients, making --start a no-op. Kill it once and start fresh. */
+        log_msg("audio: PulseAudio endpoint unreachable; restarting daemon");
+        if (spawn_pulseaudio_cmd(helper, home, tmpdir, 1, NULL) < 0) {
+            snprintf(g_status, sizeof(g_status),
+                     "could not stop stale Termux PulseAudio");
+            log_msg("audio: %s: %s", g_status, strerror(errno));
+            return -1;
+        }
+        {
+            int64_t deadline = monotonic_ms() + timeout_ms;
+
+            while (tcp_listening() && monotonic_ms() < deadline)
+                wait_ms(50);
+        }
+        wait_ms(150);
+        force_kill_stale_pulseaudio();
+        wait_ms(100);
         if (spawn_pulseaudio_cmd(helper, home, tmpdir, 0,
                                  daemon_config_ok ? daemon_config : NULL) < 0) {
             snprintf(g_status, sizeof(g_status),

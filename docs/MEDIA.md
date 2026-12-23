@@ -51,10 +51,13 @@ audio playback  ffmpeg -re ... -vn -f pulse default
   routes PulseAudio to Termux's OpenSL ES sink. Audio-only playback reports an
   error if no PulseAudio endpoint is reachable. Video playback never loses its
   picture to an unavailable or hung audio endpoint: if the PulseAudio output
-  fails or its handshake stalls, the engine restarts the same position
+  exits with an error, or its handshake stalls past a 4 second startup grace
+  without presenting a frame, the engine restarts the same position
   video-only, keeps delivering frames, clears the fatal error, and reports
   `xenus_media_play_audio_muted() == 1` so the player shows "Audio unavailable
-  - muted". Seek keeps the muted state; a new play start retries audio.
+  - muted". A non-fatal stderr message while FFmpeg is still running does not
+  mute working audio. Seek keeps the muted state; a new play start retries
+  audio.
 - **Pause/seek.** Pause uses `SIGSTOP`/`SIGCONT` on the FFmpeg child; seek
   restarts the child at the requested offset with the same output layout and
   preserves the paused/playing state. Progress is derived from wall-clock time

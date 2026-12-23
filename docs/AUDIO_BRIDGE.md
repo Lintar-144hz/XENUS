@@ -59,8 +59,10 @@ XENUS startup, before any application or XDG autostart entry is spawned:
    cookie authentication. Because Termux's stock `default.pa` loads
    `module-sles-sink` after `default.pa.d`, XENUS also generates a managed
    copy `${PREFIX}/etc/pulse/xenus-default.pa` from that file with the active
-   OpenSL ES line disabled, preserving all other lines and the drop-in
-   include. The daemon is started with `pulseaudio --start -n -F
+   OpenSL ES line and `module-suspend-on-idle` disabled, preserving all other
+   lines and the drop-in include. Suspending the AAudio sink on idle can
+   wedge the Termux daemon when the next stream wakes it, so XENUS keeps the
+   sink active instead. The daemon is started with `pulseaudio --start -n -F
    <managed-copy>` so only the AAudio sink is opened; without
    `module-aaudio-sink` the stock `default.pa` path is kept. If an older
    daemon is already running and the drop-in or managed config changes,
@@ -87,10 +89,13 @@ XENUS startup, before any application or XDG autostart entry is spawned:
    not already accepting connections, XENUS executes
    `${PREFIX}/bin/pulseaudio --start --exit-idle-time=-1` directly with
    `HOME=<Termux home>`, `TMPDIR=<Termux prefix>/tmp`, and without any
-   inherited `PULSE_SERVER`/`PULSE_COOKIE`. It waits up to 8 seconds for the
-   listener and AAudio initialization (`XENUS_AUDIO_BRIDGE_TIMEOUT_MS` can
-   lower/raise this within 1–10000 ms) and reports failure honestly if the
-   listener or cookie is missing.
+   inherited `PULSE_SERVER`/`PULSE_COOKIE`. If the endpoint stays unreachable
+   (a stale/hung daemon can hold the PID and port while refusing or stalling
+   connections), XENUS stops it once with `pulseaudio --kill`, force-stops any
+   remaining XENUS-managed PulseAudio process that ignores SIGTERM, and retries
+   the start. It waits up to 8 seconds for the listener and AAudio initialization
+   (`XENUS_AUDIO_BRIDGE_TIMEOUT_MS` can lower/raise this within 1–10000 ms)
+   and reports failure honestly if the listener or cookie is missing.
 6. **Keep the daemon alive across XENUS exit.** XENUS has no audio daemon or
    background thread; it only prepares and probes the existing Termux
    PulseAudio process. Shutdown releases only the module state so other
@@ -137,5 +142,5 @@ The test covers non-Termux no-op behavior, rejection of symlinked or
 writable helpers, loopback-only/cookie-only drop-in content, managed profile
 override, cookie export, foreign-file preservation, honest failure on a
 missing cookie, AAudio sink selection and ordering before the TCP listener,
-managed daemon config generation with OpenSL ES disabled, and one-time daemon
-reload when an older config is updated.
+managed daemon config generation with OpenSL ES and idle suspend disabled,
+and one-time daemon reload when an older config is updated.

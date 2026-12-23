@@ -497,7 +497,7 @@ static void test_video_audio_fallback(const char *avmp4)
                 if (rc == 0) {
                     CHECK(xenus_media_play_audio_muted() == 0,
                           "hung PulseAudio starts with audio attempted");
-                    drain_until_done(7.0, &got, &ended, &errored);
+                    drain_until_done(9.0, &got, &ended, &errored);
                     CHECK(got, "video frames arrive after hung audio timeout");
                     CHECK(ended && !errored,
                           "video finishes muted after hung audio timeout");

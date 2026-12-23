@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -377,6 +378,7 @@ static void test_aaudio_preferred(const char *self)
         snprintf(cfg, sizeof(cfg),
                  "load-module module-native-protocol-unix\n"
                  ".include %s/etc/pulse/default.pa.d\n"
+                 "load-module module-suspend-on-idle\n"
                  "load-module module-sles-sink\n"
                  "#load-module module-aaudio-sink\n",
                  prefix);
@@ -432,6 +434,9 @@ static void test_aaudio_preferred(const char *self)
     CHECK(txt && strstr(txt, "\nload-module module-sles-sink") == NULL &&
               strstr(txt, ".include") != NULL,
           "managed config keeps the drop-in include");
+    CHECK(txt && strstr(txt, "#load-module module-suspend-on-idle # disabled by XENUS") != NULL &&
+              strstr(txt, "\nload-module module-suspend-on-idle") == NULL,
+          "managed config disables idle suspend that wedges AAudio");
     snprintf(mod, sizeof(mod),
              "%s/etc/pulse/default.pa.d/10-xenus-proot-bridge.pa", prefix);
     txt = read_text(mod);
@@ -469,6 +474,97 @@ static void test_aaudio_preferred(const char *self)
         kill(pid, SIGTERM);
         nanosleep(&ts, NULL);
         kill(pid, SIGKILL);
+    }
+}
+
+static void test_stale_daemon_restart(const char *self)
+{
+    char base[] = "/tmp/xenus-audio-stale-XXXXXX";
+    char root[256], prefix[400], home[400], helper[500], args[650];
+    char pidfile[650];
+    char *txt;
+    int listener, pid = 0;
+    pid_t decoy = 0;
+
+    if (!mkdtemp(base)) {
+        CHECK(0, "stale-daemon sandbox mkdtemp");
+        return;
+    }
+    snprintf(root, sizeof(root), "%s", base);
+    snprintf(prefix, sizeof(prefix), "%s/files/usr", root);
+    snprintf(home, sizeof(home), "%s/files/home", root);
+    make_sandbox(root, prefix, home);
+
+    listener = open_test_listener();
+    if (listener < 0) {
+        /* A real daemon owns the budget port; do not disturb it. */
+        return;
+    }
+    close(listener); /* port now appears not listening, like a hung daemon */
+
+    snprintf(args, sizeof(args), "%s/helper.args", root);
+    snprintf(pidfile, sizeof(pidfile), "%s/fake-daemon.pid", root);
+    snprintf(helper, sizeof(helper), "%s/bin/pulseaudio", prefix);
+    /* First --start mimics pulseaudio --start refusing because a stale
+     * daemon holds the PID/port; the retry after --kill starts a listener. */
+    write_text(helper,
+               "#!/bin/sh\n"
+               "printf '%s\\n' \"$1\" >> \"$XENUS_AUDIO_TEST_ARGS\"\n"
+               "if [ \"$1\" = \"--start\" ]; then\n"
+               "    starts=$(grep -c '^--start$' \"$XENUS_AUDIO_TEST_ARGS\")\n"
+               "    if [ \"$starts\" -ge 2 ]; then\n"
+               "        \"$XENUS_AUDIO_TEST_SELF\" --fake-daemon &\n"
+               "        printf '%s\\n' \"$!\" > \"$XENUS_AUDIO_TEST_PID\"\n"
+               "    fi\n"
+               "fi\n"
+               "exit 0\n",
+               0700);
+    setenv("XENUS_TERMUX_PREFIX", prefix, 1);
+    setenv("XENUS_TERMUX_HOME", home, 1);
+    snprintf(root, sizeof(root), "%s/profile.d", base);
+    setenv("XENUS_AUDIO_BRIDGE_PROFILE_DIR", root, 1);
+    setenv("XENUS_AUDIO_BRIDGE_TIMEOUT_MS", "300", 1);
+    setenv("XENUS_AUDIO_TEST_ARGS", args, 1);
+    setenv("XENUS_AUDIO_TEST_PID", pidfile, 1);
+    setenv("XENUS_AUDIO_TEST_SELF", self, 1);
+    unlink(args);
+    unlink(pidfile);
+    decoy = fork();
+    if (decoy == 0) {
+        execl("/bin/sh", "sh", "-c", "sleep 3", "pulseaudio", "--start",
+              "--exit-idle-time=-1", "xenus-default.pa", (char *)NULL);
+        _exit(127);
+    }
+    CHECK(decoy > 0, "spawn decoy shell mentioning pulseaudio");
+    {
+        struct timespec ts = {0, 50000000L};
+
+        nanosleep(&ts, NULL);
+    }
+
+    CHECK(xenus_audio_bridge_init() == 1,
+          "stale unreachable daemon is killed and restarted");
+    CHECK(decoy > 0 && kill(decoy, 0) == 0,
+          "stale recovery ignores non-pulseaudio processes with matching args");
+    CHECK(strstr(xenus_audio_bridge_status(), "ready") != NULL,
+          "restarted daemon becomes ready");
+    txt = read_text(args);
+    CHECK(txt && strstr(txt, "--start\n--kill\n--start\n") != NULL,
+          "bridge retries start only after killing the stale daemon");
+    txt = read_text(pidfile);
+    if (txt)
+        pid = atoi(txt);
+    xenus_audio_bridge_shutdown();
+    if (pid > 0) {
+        struct timespec ts = {0, 100000000L};
+
+        kill(pid, SIGTERM);
+        nanosleep(&ts, NULL);
+        kill(pid, SIGKILL);
+    }
+    if (decoy > 0) {
+        kill(decoy, SIGKILL);
+        waitpid(decoy, NULL, 0);
     }
 }
 
@@ -534,6 +630,7 @@ int main(int argc, char **argv)
         close(listener);
         listener = -1;
     }
+    test_stale_daemon_restart(self);
     test_aaudio_preferred(self);
     printf("audio_bridge_test: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
